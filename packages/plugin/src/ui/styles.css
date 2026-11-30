@@ -258,10 +258,99 @@ html[data-theme-mode="dark"] {
   flex-wrap: wrap;
 }
 
+.mf-mobile-queue-toggle {
+  display: none;
+}
+
 @media (max-width: 860px) {
+  .mf-mobile-queue-toggle {
+    display: inline-flex;
+  }
   .mf-queue-rail {
     display: none;
   }
+  .mf-queue-rail.is-mobile-open {
+    display: flex;
+    position: fixed;
+    top: 56px;
+    left: 0;
+    bottom: 0;
+    width: min(84vw, 310px);
+    z-index: 90;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+  }
+}
+
+/* Inline PDF Reader & Drag-to-Crop Stage */
+.mf-pdf-stage {
+  border-radius: 10px;
+  border: 1px solid var(--b3-border-color);
+  background: var(--b3-theme-surface);
+  overflow: hidden;
+}
+
+.mf-pdf-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--b3-border-color);
+  background: var(--b3-theme-surface);
+}
+
+.mf-pdf-canvas-viewport {
+  max-height: 62vh;
+  overflow: auto;
+  text-align: center;
+  padding: 12px;
+  background: rgba(128, 136, 132, 0.08);
+}
+
+.mf-pdf-canvas-wrap {
+  position: relative;
+  display: inline-block;
+  cursor: crosshair;
+  user-select: none;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
+}
+
+.mf-pdf-crop-box {
+  position: absolute;
+  border: 2px dashed var(--mf-accent);
+  background: rgba(27, 122, 67, 0.18);
+  pointer-events: none;
+}
+
+/* Keyboard Shortcuts Cheatsheet */
+.mf-kb-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.mf-kb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--b3-theme-surface);
+  border: 1px solid var(--b3-border-color);
+  font-size: 13px;
+}
+
+.mf-kb-row kbd {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--b3-border-color);
+  background: var(--b3-theme-background);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .mf-container {

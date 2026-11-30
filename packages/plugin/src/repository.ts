@@ -14,11 +14,13 @@ import {
   inspectElementMetrics,
   isLeechNode,
   normalizePriority,
+  optimizeFsrsWeightsFromLogs,
   rateFsrsSnapshot,
   renderPdfSectionDocumentMarkdown,
   resolveInheritedPriority,
   scheduleReadingAdvance,
   scheduleReadingSnooze,
+  splitMarkdownIntoSections,
   type ActivityEvent,
   type ActivityEventType,
   type AutomationConfig,
@@ -27,13 +29,17 @@ import {
   type DiveCollection,
   type DraftCardRecord,
   type ElementMetricsReport,
+  type EpubChapterPlan,
   type FormulaClozeSpec,
+  type FsrsOptimizationResult,
   type FsrsRatingValue,
   type GentlePostponePlan,
   type HeatmapSummary,
   type ImageClozeSpec,
+  type ImportedFlashcard,
   type IrNodeRecord,
   type KnowledgeTreeNode,
+  type MarkdownSplitPlan,
   type NodeKind,
   type PdfChapterPlan,
   type PlannedPdfSection,
@@ -43,6 +49,7 @@ import {
   type RetentionAnalyticsReport,
   type ReviewLogEntry,
   type ReviewSessionMode,
+  type SplitMarkdownOptions,
   type SpreadPlan,
   type UnifiedFlowRules,
   type WorkloadForecast,
@@ -482,7 +489,13 @@ export class MemoFlowRepository {
     const node = this.state.nodes[blockId];
     if (!node) throw new Error(`闪卡 ${blockId} 不存在`);
     const stateBefore = node.fsrs?.state ?? 0;
-    const res = rateFsrsSnapshot(node.fsrs, rating, nowMs, this.state.rules.fsrsRequestRetention);
+    const res = rateFsrsSnapshot(
+      node.fsrs,
+      rating,
+      nowMs,
+      this.state.rules.fsrsRequestRetention,
+      this.state.rules.fsrsCustomWeights,
+    );
     node.fsrs = res.card;
     node.dueAt = res.dueAt;
     node.postponeUntil = null;
@@ -563,6 +576,342 @@ export class MemoFlowRepository {
     if (options.anchorBlockId !== undefined) node.readingAnchorBlockId = options.anchorBlockId;
     await this.saveState();
     return node;
+  }
+
+  public async savePdfPageProgress(blockId: string, pageNumber: number, totalPages?: number): Promise<IrNodeRecord> {
+    await this.load();
+    const node = this.state.nodes[blockId];
+    if (!node) throw new Error(`节点 ${blockId} 不存在`);
+    const safePage = Math.max(1, Math.round(pageNumber));
+    node.sourceAnchor = {
+      ...(node.sourceAnchor ?? { notebookId: node.notebookId, docId: node.rootDocId, blockId: node.blockId }),
+      pdfPage: safePage,
+    };
+    if (totalPages && totalPages > 0) {
+      node.readingScrollRatio = Math.max(0, Math.min(1, Number((safePage / totalPages).toFixed(4))));
+    }
+    await this.saveState();
+    return node;
+  }
+
+  public previewPersonalFsrsOptimization(minTransitions = 20): FsrsOptimizationResult {
+    return optimizeFsrsWeightsFromLogs(this.state.reviewLogs, { minTransitions });
+  }
+
+  public async applyPersonalFsrsOptimization(minTransitions = 20): Promise<FsrsOptimizationResult> {
+    await this.load();
+    const res = optimizeFsrsWeightsFromLogs(this.state.reviewLogs, { minTransitions });
+    if (res.canOptimize) {
+      this.state.rules = { ...this.state.rules, fsrsCustomWeights: res.weights };
+      await this.saveState();
+    }
+    return res;
+  }
+
+  public async resetPersonalFsrsWeights(): Promise<void> {
+    await this.load();
+    this.state.rules = { ...this.state.rules, fsrsCustomWeights: null };
+    await this.saveState();
+  }
+
+  /**
+   * SuperMemo-style Markdown Split:
+   * Splits a long SiYuan document into child sub-documents with gradient priority & staggered dates.
+   */
+  public async splitMarkdownDocument(
+    sourceBlockId: string,
+    options: Omit<SplitMarkdownOptions, 'sourceTitle'> & {
+      createDive?: boolean;
+      dismissSource?: boolean;
+      onProgress?: (done: number, total: number, title: string) => void;
+    } = {},
+  ): Promise<{ plan: MarkdownSplitPlan; createdDocIds: string[]; diveId: string | null }> {
+    await this.load();
+    const live = await this.getLiveBlockContent(sourceBlockId);
+    const blk = await this.api.getBlockById(sourceBlockId);
+    const parentNode = this.state.nodes[sourceBlockId];
+    const notebookId = blk?.box ?? parentNode?.notebookId;
+    const rootDocId = blk?.root_id ?? parentNode?.rootDocId ?? sourceBlockId;
+    if (!notebookId) throw new Error('无法识别目标笔记本，请先确保该文档存在于思源笔记本中');
+
+    const sourceTitle = parentNode?.title || blk?.hpath?.split('/').pop() || '长文拆分';
+    const plan = splitMarkdownIntoSections(live.markdown, { ...options, sourceTitle });
+    if (plan.sections.length === 0) {
+      throw new Error('文档内容为空，无法拆分');
+    }
+
+    const baseHpath = (blk?.hpath || `/${sourceTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 50)}`).replace(/\/+$/, '');
+    const nowMs = options.nowMs ?? Date.now();
+    const createdDocIds: string[] = [];
+
+    for (let i = 0; i < plan.sections.length; i++) {
+      const sec = plan.sections[i]!;
+      options.onProgress?.(i + 1, plan.sections.length, sec.title);
+      const safeName = `${String(i + 1).padStart(2, '0')}_${sec.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48)}`;
+      const secMd = [
+        sec.markdown,
+        '',
+        `> 拆分自：((${rootDocId} "${sourceTitle.replace(/"/g, '')}")) · 第 ${i + 1}/${plan.sections.length} 节`,
+      ].join('\n');
+      const secDocId = await this.api.createDocWithMd(notebookId, `${baseHpath}/${safeName}`, secMd);
+      createdDocIds.push(secDocId);
+
+      const node: IrNodeRecord = {
+        blockId: secDocId,
+        rootDocId: secDocId,
+        notebookId,
+        parentBlockId: rootDocId,
+        pathNodeIds: [notebookId, rootDocId, secDocId],
+        title: `${sourceTitle} · ${sec.title}`,
+        kind: 'excerpt',
+        lifecycle: 'active',
+        explicitPriority: sec.priority,
+        effectivePriority: sec.priority,
+        createdAt: nowMs,
+        dueAt: sec.dueAt,
+        postponeUntil: null,
+        intervalMs: this.state.rules.readingInitialIntervalMs,
+        reps: 0,
+        lapses: 0,
+        lastHandledAt: null,
+        readingScrollRatio: 0,
+        frontMd: sec.markdown,
+        sourceAnchor: { notebookId, docId: secDocId, blockId: secDocId },
+      };
+      this.state.nodes[secDocId] = node;
+      await this.syncBlockAttrs(node);
+    }
+
+    if (options.dismissSource && parentNode) {
+      parentNode.lifecycle = 'dismissed';
+      await this.syncBlockAttrs(parentNode);
+    }
+
+    let diveId: string | null = null;
+    if (options.createDive) {
+      const dive = await this.createDive(
+        `拆分：${sourceTitle.slice(0, 26)}`,
+        [rootDocId, ...createdDocIds],
+        `按${plan.strategy === 'heading' ? ` H${plan.headingLevel} 标题` : '字数'}拆分为 ${createdDocIds.length} 节`,
+        nowMs,
+      );
+      diveId = dive.id;
+    }
+
+    await this.saveState();
+    return { plan, createdDocIds, diveId };
+  }
+
+  /**
+   * Imports a parsed EPUB book into SiYuan child documents with staggered due dates & automatic Dive.
+   */
+  public async importEpubBook(input: {
+    notebookId: string;
+    plan: EpubChapterPlan;
+    selectedIndices?: number[];
+    createDive?: boolean;
+    nowMs?: number;
+    onProgress?: (done: number, total: number, title: string) => void;
+  }): Promise<{ rootDocId: string; createdDocIds: string[]; diveId: string | null }> {
+    await this.load();
+    const nowMs = input.nowMs ?? Date.now();
+    const chosen = input.selectedIndices ? new Set(input.selectedIndices) : null;
+    const chapters = input.plan.chapters.filter((c) => (chosen ? chosen.has(c.index) : true));
+    if (chapters.length === 0) throw new Error('请至少选择一个 EPUB 章节导入');
+
+    const safeBook = input.plan.bookTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 56) || 'EPUB书籍';
+    const rootMd = [
+      `# ${input.plan.bookTitle}`,
+      '',
+      `> EPUB 自动拆章导入 · 共 ${chapters.length} 章`,
+      '',
+      ...chapters.map(
+        (c, i) => `${i + 1}. **${c.title}**（P${c.priority} · ${c.staggerOffsetDays === 0 ? '今日开始' : `+${c.staggerOffsetDays}天后`} · ${c.charCount} 字）`,
+      ),
+    ].join('\n');
+    const rootDocId = await this.api.createDocWithMd(input.notebookId, `/${safeBook}`, rootMd);
+    const createdDocIds: string[] = [];
+
+    for (let i = 0; i < chapters.length; i++) {
+      const ch = chapters[i]!;
+      input.onProgress?.(i + 1, chapters.length, ch.title);
+      const safeSec = `${String(i + 1).padStart(2, '0')}_${ch.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48)}`;
+      const secDocId = await this.api.createDocWithMd(
+        input.notebookId,
+        `/${safeBook}/${safeSec}`,
+        ch.markdown.slice(0, 120_000),
+      );
+      createdDocIds.push(secDocId);
+
+      const node: IrNodeRecord = {
+        blockId: secDocId,
+        rootDocId: secDocId,
+        notebookId: input.notebookId,
+        parentBlockId: rootDocId,
+        pathNodeIds: [input.notebookId, rootDocId, secDocId],
+        title: `${input.plan.bookTitle} · ${ch.title}`,
+        kind: 'topic',
+        lifecycle: 'active',
+        explicitPriority: ch.priority,
+        effectivePriority: ch.priority,
+        createdAt: nowMs,
+        dueAt: ch.dueAt,
+        postponeUntil: null,
+        intervalMs: this.state.rules.readingInitialIntervalMs,
+        reps: 0,
+        lapses: 0,
+        lastHandledAt: null,
+        readingScrollRatio: 0,
+        frontMd: ch.markdown.slice(0, 4000),
+        sourceAnchor: { notebookId: input.notebookId, docId: secDocId, blockId: secDocId },
+      };
+      this.state.nodes[secDocId] = node;
+      await this.syncBlockAttrs(node);
+    }
+
+    let diveId: string | null = null;
+    if (input.createDive !== false) {
+      const dive = await this.createDive(
+        input.plan.bookTitle,
+        [rootDocId, ...createdDocIds],
+        `EPUB 自动拆章（共 ${createdDocIds.length} 章）`,
+        nowMs,
+      );
+      diveId = dive.id;
+    }
+
+    await this.saveState();
+    return { rootDocId, createdDocIds, diveId };
+  }
+
+  /**
+   * Bulk imports Anki (.apkg / .txt / .tsv / .csv) flashcards into a SiYuan Deck document + FSRS-6 queue.
+   */
+  public async importAnkiFlashcards(input: {
+    notebookId: string;
+    deckName: string;
+    cards: ImportedFlashcard[];
+    priority?: PushQueuePriority;
+    staggerPerDay?: number;
+    createDive?: boolean;
+    nowMs?: number;
+    onProgress?: (done: number, total: number) => void;
+  }): Promise<{ deckDocId: string; importedIds: string[]; diveId: string | null }> {
+    await this.load();
+    if (input.cards.length === 0) throw new Error('没有可导入的 Anki 卡片');
+    const nowMs = input.nowMs ?? Date.now();
+    const prio = normalizePriority(input.priority ?? 4);
+    const perDay = Math.max(5, Math.min(200, Math.round(input.staggerPerDay ?? 25)));
+    const safeDeck = input.deckName.replace(/[\\/:*?"<>|]/g, '_').slice(0, 56) || 'Anki牌组';
+
+    const deckDocId = await this.api.createDocWithMd(
+      input.notebookId,
+      `/Anki导入_${safeDeck}`,
+      `# ${input.deckName}\n\n> 从 Anki 导入共 **${input.cards.length}** 张卡片（按每天 ${perDay} 张错峰排入 FSRS-6 队列）`,
+    );
+
+    const importedIds: string[] = [];
+    const maxImport = Math.min(input.cards.length, 500);
+    for (let i = 0; i < maxImport; i++) {
+      const card = input.cards[i]!;
+      input.onProgress?.(i + 1, maxImport);
+      const md = [
+        `**[Anki ${card.clozeKind === 'text' ? '挖空' : '问答'}]** ${card.title}`,
+        '',
+        card.frontMd,
+        '',
+        `> 答案：${card.backMd.replace(/\n/g, '\n> ')}`,
+        ...(card.tags.length > 0 ? ['', `标签：${card.tags.map((t) => `#${t}#`).join(' ')}`] : []),
+      ].join('\n');
+
+      const blkId = await this.api.appendChildBlock(deckDocId, md);
+      const dayOffset = Math.floor(i / perDay);
+      const dueAt = nowMs + dayOffset * 86_400_000;
+      const fsrsSnap = createInitialFsrsSnapshot(dueAt);
+      const node: IrNodeRecord = {
+        blockId: blkId,
+        rootDocId: deckDocId,
+        notebookId: input.notebookId,
+        parentBlockId: deckDocId,
+        pathNodeIds: [input.notebookId, deckDocId, blkId],
+        title: card.title,
+        kind: 'item',
+        lifecycle: 'active',
+        explicitPriority: prio,
+        effectivePriority: prio,
+        createdAt: nowMs,
+        dueAt,
+        postponeUntil: null,
+        intervalMs: this.state.rules.readingInitialIntervalMs,
+        reps: 0,
+        lapses: 0,
+        lastHandledAt: null,
+        fsrs: fsrsSnap,
+        clozeKind: card.clozeKind,
+        clozeGroup: 1,
+        frontMd: card.frontMd,
+        backMd: card.backMd,
+        sourceAnchor: { notebookId: input.notebookId, docId: deckDocId, blockId: blkId },
+      };
+      this.state.nodes[blkId] = node;
+      importedIds.push(blkId);
+    }
+
+    let diveId: string | null = null;
+    if (input.createDive !== false) {
+      const dive = await this.createDive(
+        `Anki: ${input.deckName.slice(0, 26)}`,
+        [deckDocId],
+        `Anki 导入共 ${importedIds.length} 张 FSRS-6 卡片`,
+        nowMs,
+      );
+      diveId = dive.id;
+    }
+
+    await this.saveState();
+    return { deckDocId, importedIds, diveId };
+  }
+
+  /**
+   * Imports pasted Web Article / Markdown text into SiYuan and optionally auto-splits it into sections.
+   */
+  public async importWebOrMarkdownArticle(input: {
+    notebookId: string;
+    title: string;
+    markdown: string;
+    autoSplit?: boolean;
+    headingLevel?: 1 | 2 | 3;
+    priority?: PushQueuePriority;
+    createDive?: boolean;
+    nowMs?: number;
+  }): Promise<{ rootDocId: string; createdIds: string[]; diveId: string | null }> {
+    await this.load();
+    const cleanTitle = input.title.trim() || '网页渐进文章';
+    const safePath = `/${cleanTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 56)}`;
+    const rootDocId = await this.api.createDocWithMd(input.notebookId, safePath, input.markdown);
+
+    if (input.autoSplit) {
+      // Wait briefly for SiYuan SQLite indexer so getBlockById sees the new doc
+      for (let i = 0; i < 15; i++) {
+        if (await this.api.getBlockById(rootDocId)) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const split = await this.splitMarkdownDocument(rootDocId, {
+        strategy: 'auto',
+        headingLevel: input.headingLevel ?? 2,
+        startPriority: input.priority ?? 3,
+        endPriority: normalizePriority((input.priority ?? 3) + 3),
+        createDive: input.createDive ?? true,
+        nowMs: input.nowMs,
+      });
+      return { rootDocId, createdIds: split.createdDocIds, diveId: split.diveId };
+    }
+
+    const node = await this.enrollBlockAsReading(rootDocId, {
+      explicitPriority: input.priority ?? 4,
+      title: cleanTitle,
+    });
+    return { rootDocId, createdIds: [node.blockId], diveId: null };
   }
 
   public async updateBlockMarkdownInline(blockId: string, markdown: string): Promise<void> {
@@ -1352,17 +1701,33 @@ export class MemoFlowRepository {
     return { autoEnrolledIds, autoPostponedCount };
   }
 
-  public async getLiveBlockContent(blockId: string): Promise<{ markdown: string; images: string[]; hpath: string }> {
+  public async getLiveBlockContent(
+    blockId: string,
+  ): Promise<{ markdown: string; images: string[]; pdfAsset: string | null; hpath: string }> {
+    const cached = this.state.nodes[blockId];
     const blk = await this.api.getBlockById(blockId);
     if (!blk) {
-      const cached = this.state.nodes[blockId];
       const fallback = cached?.frontMd ?? '';
-      return { markdown: fallback, images: extractAssetImagesFromMarkdown(fallback), hpath: cached?.title ?? blockId };
+      return {
+        markdown: fallback,
+        images: extractAssetImagesFromMarkdown(fallback),
+        pdfAsset: cached?.sourceAnchor?.pdfAsset ?? extractPdfAssetFromMarkdown(fallback),
+        hpath: cached?.title ?? blockId,
+      };
     }
-    const md = stripKramdownIal(blk.markdown || blk.content || '');
+
+    let md = stripKramdownIal(blk.markdown || blk.content || '');
+    if (blk.type === 'd') {
+      const exported = await this.api.exportDocMarkdown(blk.id);
+      if (exported && exported.content.trim().length > md.length) {
+        md = stripKramdownIal(exported.content);
+      }
+    }
+
     return {
       markdown: md,
       images: extractAssetImagesFromMarkdown(md),
+      pdfAsset: cached?.sourceAnchor?.pdfAsset ?? extractPdfAssetFromMarkdown(md),
       hpath: blk.hpath || blk.content?.slice(0, 40) || blockId,
     };
   }

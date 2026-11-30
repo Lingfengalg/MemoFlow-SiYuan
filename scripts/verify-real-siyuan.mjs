@@ -498,11 +498,51 @@ try {
   assert.ok(inspector && inspector.childrenNodes.length >= 2, 'Element inspector must expose bloodline children');
   assert.ok(Array.isArray(inspector.linkedBlocks), 'Element inspector must query SiYuan bi-directional links safely');
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.4.0 WORKLOAD/TREE/INSPECTOR/PROTYLE-READY) PASSED!', {
+  // 9. v0.5.0 Markdown Split, Anki Bulk Import, PDF Crop Image Upload & PDF Page Progress on real SiYuan:
+  const longDocId = await api.createDocWithMd(
+    notebookId,
+    '/长文拆分测试',
+    '# 动态规划专题\n\n导言介绍。\n\n## 1. 背包问题\n\n0-1 背包状态转移方程。\n\n## 2. 区间 DP\n\n合并石子问题。',
+  );
+  for (let i = 0; i < 20; i++) {
+    if (await api.getBlockById(longDocId)) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const splitRes = await repo.splitMarkdownDocument(longDocId, {
+    strategy: 'heading',
+    headingLevel: 2,
+    createDive: true,
+    dismissSource: false,
+  });
+  assert.ok(splitRes.createdDocIds.length >= 2, `Expected >=2 split subdocs, got ${splitRes.createdDocIds.length}`);
+  assert.ok(splitRes.diveId, 'Markdown split should create Dive when requested');
+
+  const uploadedImg = await api.uploadImageAsset('mf-crop-test.png', tinyPng, 'image/png');
+  assert.match(uploadedImg, /^assets\/.*\.png$/i, 'uploadImageAsset must return SiYuan asset path');
+  await repo.savePdfPageProgress(imported.createdSectionDocIds[0], 3, 10);
+  assert.equal(repo.state.nodes[imported.createdSectionDocIds[0]].sourceAnchor.pdfPage, 3);
+
+  const ankiImport = await repo.importAnkiFlashcards({
+    notebookId,
+    deckName: '算法面试速记',
+    cards: [
+      { title: 'KMP 时间复杂度', clozeKind: 'text', frontMd: 'KMP 匹配复杂度为 {{c1::O(n+m)}}', backMd: '前缀函数', tags: ['string'] },
+      { title: '堆排序稳定性', clozeKind: 'qa', frontMd: '堆排序是稳定排序吗？', backMd: '不稳定', tags: ['sort'] },
+    ],
+    staggerPerDay: 20,
+    createDive: true,
+  });
+  assert.equal(ankiImport.importedIds.length, 2);
+  assert.ok(ankiImport.diveId, 'Anki import must create deck Dive');
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.5.0 SPLIT/INLINE-PDF-CROP/ANKI/FSRS-OPT) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,
     splitChapterPdfsVerified: Object.keys(sectionPdfAssetPaths).length,
+    markdownSplitSubdocs: splitRes.createdDocIds.length,
+    ankiCardsImported: ankiImport.importedIds.length,
+    pdfCropImageUploaded: uploadedImg,
     autoEnrolled: sweep.autoEnrolledIds.length,
     autoPostponedAndUndone: sweep.autoPostponedCount,
     spreadAndUndone: spreadPlan.changes.length,

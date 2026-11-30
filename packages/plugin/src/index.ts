@@ -14,7 +14,9 @@ import { MemoFlowRepository } from './repository.js';
 import { FlowWorkspaceController } from './ui/FlowWorkspace.js';
 import { DockPanelController } from './ui/DockPanel.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ui/ClozeModal.js';
+import { openExternalImportModal } from './ui/ExternalImportModal.js';
 import { openPdfAutoImportModal } from './ui/PdfAutoImportModal.js';
+import { openSplitMarkdownModal } from './ui/SplitMarkdownModal.js';
 
 const FLOW_TAB_TYPE = 'memoflow_flow_tab';
 const DOCK_TYPE = 'memoflow_dock';
@@ -131,6 +133,19 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     });
     detail.menu.addItem({
       icon: 'iconMemoFlow',
+      label: 'MemoFlow：按标题一键拆分长文入队 (Split)',
+      click: () =>
+        void openSplitMarkdownModal({
+          repo: this.repo,
+          sourceBlockId: rootId,
+          onSplitDone: ({ diveId }) => {
+            void this.refreshAllViews();
+            this.openFlowWorkspace({ diveId, view: 'flow' });
+          },
+        }),
+    });
+    detail.menu.addItem({
+      icon: 'iconMemoFlow',
       label: 'MemoFlow：休眠/恢复此文档分支',
       click: async () => {
         const asleep = await this.repo.toggleInactiveBranch(rootId);
@@ -181,6 +196,14 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
         this.dockController = new DockPanelController(dock.element as HTMLElement, this.repo, {
           onOpenFlow: (opts) => this.openFlowWorkspace(opts),
           onOpenPdfAutoImport: () => this.openPdfAutoImport(),
+          onOpenExternalImport: () =>
+            void openExternalImportModal({
+              repo: this.repo,
+              onImported: ({ diveId }) => {
+                void this.refreshAllViews();
+                this.openFlowWorkspace({ diveId, view: 'flow' });
+              },
+            }),
           onCaptureCurrentBlock: () => this.handleCaptureActiveBlock(),
         });
         void this.dockController.render();

@@ -8,3 +8,6 @@ export * from './cloze.js';
 export * from './heatmap.js';
 export * from './pdf-plan.js';
 export * from './analytics.js';
+export * from './splitter.js';
+export * from './fsrs-optimizer.js';
+export * from './importers.js';

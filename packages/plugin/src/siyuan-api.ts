@@ -148,6 +148,40 @@ export class SiYuanKernelClient implements SiYuanApiTransport {
     return uploadedPath.replace(/^\/+/, '');
   }
 
+  public async uploadImageAsset(fileName: string, bytes: Uint8Array, mimeType = 'image/png'): Promise<string> {
+    const safeName = fileName.replace(/[\\/:*?"<>|]/g, '_');
+    const finalName = /\.(png|jpe?g|webp)$/i.test(safeName) ? safeName : `${safeName}.png`;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const form = new FormData();
+    form.append('assetsDirPath', '/assets/');
+    form.append('file[]', new Blob([copy.buffer], { type: mimeType }), finalName);
+    const resp = await fetch(`${this.baseUrl}/api/asset/upload`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: form,
+    });
+    if (!resp.ok) throw new Error(`上传图片失败 HTTP ${resp.status}`);
+    const json = (await resp.json()) as KernelEnvelope<{ succMap?: Record<string, string>; errFiles?: string[] }>;
+    if (json.code !== 0) throw new Error(`上传图片失败 (${json.code}): ${json.msg}`);
+    const succ = json.data?.succMap ?? {};
+    const uploadedPath = Object.values(succ)[0];
+    if (!uploadedPath) throw new Error('思源未返回上传后的图片路径');
+    return uploadedPath.replace(/^\/+/, '');
+  }
+
+  public async exportDocMarkdown(docId: string): Promise<{ hPath: string; content: string } | null> {
+    try {
+      const data = await this.postJson<{ hPath?: string; content?: string }>('/api/export/exportMdContent', {
+        id: docId,
+      });
+      if (!data || typeof data.content !== 'string') return null;
+      return { hPath: data.hPath ?? '', content: data.content };
+    } catch {
+      return null;
+    }
+  }
+
   public async listPdfAssets(): Promise<string[]> {
     try {
       const entries = await this.postJson<Array<{ name: string; isDir: boolean }> | null>('/api/file/readDir', {

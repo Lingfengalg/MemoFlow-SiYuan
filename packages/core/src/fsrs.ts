@@ -17,17 +17,29 @@ import {
 } from './types.js';
 
 export const LOCKED_FSRS_VERSION = 'ts-fsrs@6.0.1';
+export const DEFAULT_FSRS6_WEIGHTS: readonly number[] = Object.freeze([...generatorParameters().w]);
 
-const schedulerCache = new Map<number, ReturnType<typeof fsrs>>();
+const schedulerCache = new Map<string, ReturnType<typeof fsrs>>();
 
 export function normalizeFsrsRetention(retention?: number): number {
   if (typeof retention !== 'number' || !Number.isFinite(retention)) return 0.9;
   return Math.max(0.75, Math.min(0.97, Math.round(retention * 100) / 100));
 }
 
-function getScheduler(requestRetention?: number): ReturnType<typeof fsrs> {
+export function normalizeFsrsWeights(weights?: readonly number[] | null): number[] | undefined {
+  if (!Array.isArray(weights) || weights.length !== DEFAULT_FSRS6_WEIGHTS.length) return undefined;
+  const clean: number[] = [];
+  for (const val of weights) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+    clean.push(Number(val.toFixed(4)));
+  }
+  return clean;
+}
+
+function getScheduler(requestRetention?: number, customWeights?: readonly number[] | null): ReturnType<typeof fsrs> {
   const r = normalizeFsrsRetention(requestRetention);
-  const key = Math.round(r * 100);
+  const w = normalizeFsrsWeights(customWeights);
+  const key = `${Math.round(r * 100)}|${w ? w.join(',') : 'default'}`;
   let inst = schedulerCache.get(key);
   if (!inst) {
     inst = fsrs(
@@ -36,8 +48,10 @@ function getScheduler(requestRetention?: number): ReturnType<typeof fsrs> {
         maximum_interval: 36500,
         enable_fuzz: false,
         enable_short_term: true,
+        ...(w ? { w } : {}),
       }),
     );
+    if (schedulerCache.size > 32) schedulerCache.clear();
     schedulerCache.set(key, inst);
   }
   return inst;
@@ -93,9 +107,10 @@ export function rateFsrsSnapshot(
   rating: FsrsRatingValue,
   nowMs: number,
   requestRetention?: number,
+  customWeights?: readonly number[] | null,
 ): { card: FsrsCardSnapshot; dueAt: number; intervalMs: number } {
   const baseCard = current ? snapshotToCard(current) : createEmptyCard(new Date(nowMs));
-  const outcome = getScheduler(requestRetention).next(baseCard, new Date(nowMs), ratingToGrade(rating));
+  const outcome = getScheduler(requestRetention, customWeights).next(baseCard, new Date(nowMs), ratingToGrade(rating));
   const nextSnap = cardToSnapshot(outcome.card);
   const dueAt = outcome.card.due.getTime();
   const intervalMs = Math.max(60_000, dueAt - nowMs);
@@ -128,10 +143,11 @@ export function computeRetrievability(
   snap: FsrsCardSnapshot | null | undefined,
   nowMs: number,
   requestRetention?: number,
+  customWeights?: readonly number[] | null,
 ): number | null {
   if (!snap || snap.state === State.New || snap.reps === 0 || !snap.last_review) return null;
   try {
-    const r = getScheduler(requestRetention).retrievability(snapshotToCard(snap), new Date(nowMs));
+    const r = getScheduler(requestRetention, customWeights).retrievability(snapshotToCard(snap), new Date(nowMs));
     return typeof r === 'number' && Number.isFinite(r) ? r : null;
   } catch {
     return null;
@@ -197,7 +213,9 @@ export function inspectElementMetrics(
   const baseInterval = Math.max(merged.readingInitialIntervalMs, node.intervalMs || 0);
   const overduePressure = effDue === null ? 0 : overdueMs / Math.max(1, baseInterval);
   const isCard = node.kind === 'item' || node.kind === 'exercise';
-  const r = isCard ? computeRetrievability(node.fsrs, nowMs, merged.fsrsRequestRetention) : null;
+  const r = isCard
+    ? computeRetrievability(node.fsrs, nowMs, merged.fsrsRequestRetention, merged.fsrsCustomWeights)
+    : null;
 
   return {
     fsrsStateLabel: isCard ? formatFsrsStateLabel(node.fsrs?.state) : node.kind === 'excerpt' ? '渐进摘录' : '渐进原文',
@@ -219,11 +237,12 @@ export function previewFsrsIntervals(
   current: FsrsCardSnapshot | null | undefined,
   nowMs: number,
   requestRetention?: number,
+  customWeights?: readonly number[] | null,
 ): Record<FsrsRatingValue, { dueAt: number; label: string }> {
   const ratings: FsrsRatingValue[] = [1, 2, 3, 4];
   const out = {} as Record<FsrsRatingValue, { dueAt: number; label: string }>;
   for (const r of ratings) {
-    const res = rateFsrsSnapshot(current, r, nowMs, requestRetention);
+    const res = rateFsrsSnapshot(current, r, nowMs, requestRetention, customWeights);
     out[r] = { dueAt: res.dueAt, label: formatIntervalShort(res.dueAt - nowMs) };
   }
   return out;

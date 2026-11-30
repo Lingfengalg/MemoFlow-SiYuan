@@ -33,6 +33,8 @@ export interface UnifiedFlowRules {
   dailyStreakTarget: number;
   /** FSRS target retention rate (0.75 ~ 0.97, default 0.90) */
   fsrsRequestRetention?: number;
+  /** Optional personalized 21-parameter FSRS-6 weights fitted from user reviewLogs */
+  fsrsCustomWeights?: number[] | null;
   /** Lapses threshold to flag an item as a Leech (default 4) */
   leechLapseThreshold?: number;
 }
@@ -248,5 +250,6 @@ export const DEFAULT_UNIFIED_FLOW_RULES: Readonly<UnifiedFlowRules> = Object.fre
   cutoffHour: 4,
   dailyStreakTarget: 20,
   fsrsRequestRetention: 0.9,
+  fsrsCustomWeights: null,
   leechLapseThreshold: 4,
 });

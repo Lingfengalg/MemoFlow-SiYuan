@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   buildGentlePostponePlan,
   buildHeatmapSummary,
@@ -18,8 +22,13 @@ import {
   getFormulaClozeGroups,
   getImageClozePresentation,
   getReadingIntervalGrowthFactor,
+  htmlToCleanMarkdown,
   inspectElementMetrics,
   isLeechNode,
+  optimizeFsrsWeightsFromLogs,
+  parseAnkiApkg,
+  parseAnkiTextExport,
+  parseEpubToChapterPlan,
   rateFsrsSnapshot,
   renderFormulaClozeLatex,
   renderPdfSectionDocumentMarkdown,
@@ -27,8 +36,10 @@ import {
   replayFsrsTimeline,
   resolveInheritedPriority,
   scheduleReadingAdvance,
+  splitMarkdownIntoSections,
   tokenizeLatexForCloze,
   type IrNodeRecord,
+  type ReviewLogEntry,
 } from '../index.js';
 
 function makeNode(overrides: Partial<IrNodeRecord>): IrNodeRecord {
@@ -370,4 +381,239 @@ test('v0.4.0 Workload Forecast, Spread Peak Smoother, Knowledge Tree, Leech & Re
   assert.ok(analytics.trueRetention !== null && Math.abs(analytics.trueRetention - 2 / 3) < 1e-6);
   assert.equal(analytics.diveProgress[0]!.totalNodes, 5);
   assert.equal(analytics.diveProgress[0]!.dismissedNodes, 1);
+});
+
+async function buildTestZip(files: Array<{ name: string; data: Uint8Array; deflate?: boolean }>): Promise<Uint8Array> {
+  const enc = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const cdParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const f of files) {
+    const nameBytes = enc.encode(f.name);
+    let payload = f.data;
+    let method = 0;
+    if (f.deflate) {
+      method = 8;
+      const cs = new CompressionStream('deflate-raw');
+      const w = cs.writable.getWriter();
+      const copy = new Uint8Array(f.data.byteLength);
+      copy.set(f.data);
+      void w.write(copy);
+      void w.close();
+      const r = cs.readable.getReader();
+      const chunks: Uint8Array[] = [];
+      let tot = 0;
+      for (;;) {
+        const { done, value } = await r.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          tot += value.byteLength;
+        }
+      }
+      payload = new Uint8Array(tot);
+      let p = 0;
+      for (const c of chunks) {
+        payload.set(c, p);
+        p += c.byteLength;
+      }
+    }
+
+    const lfh = new Uint8Array(30 + nameBytes.byteLength);
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, method, true);
+    lv.setUint32(18, payload.byteLength, true);
+    lv.setUint32(22, f.data.byteLength, true);
+    lv.setUint16(26, nameBytes.byteLength, true);
+    lfh.set(nameBytes, 30);
+
+    const cdh = new Uint8Array(46 + nameBytes.byteLength);
+    const cv = new DataView(cdh.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, method, true);
+    cv.setUint32(20, payload.byteLength, true);
+    cv.setUint32(24, f.data.byteLength, true);
+    cv.setUint16(28, nameBytes.byteLength, true);
+    cv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+
+    localParts.push(lfh, payload);
+    cdParts.push(cdh);
+    offset += lfh.byteLength + payload.byteLength;
+  }
+
+  const cdSize = cdParts.reduce((s, p) => s + p.byteLength, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  const all = [...localParts, ...cdParts, eocd];
+  const totalLen = all.reduce((s, p) => s + p.byteLength, 0);
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const part of all) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return out;
+}
+
+test('v0.5.0 Markdown Split preserves code fences and HTML-to-Markdown cleans MathJax', () => {
+  const md = [
+    '# 总纲',
+    '',
+    '引言段落。',
+    '',
+    '## 第一节 快速排序',
+    '',
+    '```python',
+    '## 这不是标题，在代码块内部',
+    'def qsort(a): return a',
+    '```',
+    '',
+    '## 第二节 归并排序',
+    '',
+    '稳定排序 $O(n \\log n)$。',
+  ].join('\n');
+
+  const plan = splitMarkdownIntoSections(md, { sourceTitle: '算法导论', headingLevel: 2, immediateDueCount: 1, staggerDaysPerSection: 2 });
+  assert.equal(plan.strategy, 'heading');
+  assert.equal(plan.sections.length, 3);
+  assert.match(plan.sections[1]!.markdown, /这不是标题/);
+  assert.equal(plan.sections[0]!.staggerOffsetDays, 0);
+  assert.equal(plan.sections[1]!.staggerOffsetDays, 2);
+  assert.equal(plan.sections[2]!.staggerOffsetDays, 4);
+
+  const cleaned = htmlToCleanMarkdown(
+    '<script>alert(1)</script><h2>特征值</h2><p>满足 \\(Ax = \\lambda x\\) 且 <strong>唯一</strong>。</p>',
+  );
+  assert.doesNotMatch(cleaned, /alert/);
+  assert.match(cleaned, /## 特征值/);
+  assert.match(cleaned, /\$Ax = \\lambda x\$/);
+  assert.match(cleaned, /\*\*唯一\*\*/);
+});
+
+test('v0.5.0 Personal FSRS-6 Weight Optimizer improves or matches LogLoss on review history', () => {
+  const t0 = Date.UTC(2026, 9, 1, 9, 0, 0);
+  const DAY = 86_400_000;
+  const logs: ReviewLogEntry[] = [];
+  // Generate 12 cards x 3 reviews = 24 valid post-first transitions where user forgets quickly
+  for (let c = 0; c < 12; c++) {
+    const id = `card_${c}`;
+    logs.push({ id: `${id}_1`, blockId: id, studyDayKey: '2026-10-01', reviewedAt: t0 + c * 1000, rating: 3, stateBefore: 0, scheduledDaysAfter: 2 });
+    logs.push({ id: `${id}_2`, blockId: id, studyDayKey: '2026-10-03', reviewedAt: t0 + 2 * DAY + c * 1000, rating: c % 2 === 0 ? 1 : 3, stateBefore: 2, scheduledDaysAfter: 1 });
+    logs.push({ id: `${id}_3`, blockId: id, studyDayKey: '2026-10-05', reviewedAt: t0 + 4 * DAY + c * 1000, rating: c % 3 === 0 ? 1 : 3, stateBefore: 2, scheduledDaysAfter: 3 });
+  }
+
+  const res = optimizeFsrsWeightsFromLogs(logs, { minTransitions: 20 });
+  assert.equal(res.canOptimize, true);
+  assert.equal(res.weights.length, 21);
+  assert.ok(res.baselineLogLoss !== null && res.optimizedLogLoss !== null);
+  assert.ok(res.optimizedLogLoss <= res.baselineLogLoss + 1e-6);
+
+  // Verify rateFsrsSnapshot works with custom weights
+  const rated = rateFsrsSnapshot(createInitialFsrsSnapshot(t0), 3, t0, 0.9, res.weights);
+  assert.equal(rated.card.reps, 1);
+});
+
+test('v0.5.0 Zero-Dependency EPUB Chapter Parser and Pure-TS Real SQLite Anki .apkg + TXT Importer', async () => {
+  const enc = new TextEncoder();
+
+  // 1. Real deflated EPUB archive
+  const epubBytes = await buildTestZip([
+    {
+      name: 'META-INF/container.xml',
+      data: enc.encode(`<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`),
+    },
+    {
+      name: 'OEBPS/content.opf',
+      deflate: true,
+      data: enc.encode(`
+        <package><metadata><dc:title>深入理解计算机系统</dc:title></metadata>
+        <manifest>
+          <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+          <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+          <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>
+      `),
+    },
+    {
+      name: 'OEBPS/toc.ncx',
+      deflate: true,
+      data: enc.encode(`
+        <ncx><navMap>
+          <navPoint id="n1"><navLabel><text>第 1 章 计算机系统漫游</text></navLabel><content src="ch1.xhtml"/></navPoint>
+          <navPoint id="n2"><navLabel><text>第 2 章 信息的表示和处理</text></navLabel><content src="ch2.xhtml"/></navPoint>
+        </navMap></ncx>
+      `),
+    },
+    {
+      name: 'OEBPS/ch1.xhtml',
+      deflate: true,
+      data: enc.encode(`<html><body><h1>Chapter 1</h1><p>信息就是位加上下文。Hello World 程序的生命周期非常精彩，值得深入学习。</p></body></html>`),
+    },
+    {
+      name: 'OEBPS/ch2.xhtml',
+      deflate: true,
+      data: enc.encode(`<html><body><h1>Chapter 2</h1><p>现代计算机存储和处理的信息以二值信号表示，补码运算支撑整数计算。</p></body></html>`),
+    },
+  ]);
+
+  const epubPlan = await parseEpubToChapterPlan(epubBytes);
+  assert.equal(epubPlan.bookTitle, '深入理解计算机系统');
+  assert.equal(epubPlan.chapters.length, 2);
+  assert.equal(epubPlan.chapters[0]!.title, '第 1 章 计算机系统漫游');
+  assert.match(epubPlan.chapters[1]!.markdown, /补码运算/);
+
+  // 2. Real SQLite3 Anki collection.anki2 (including a >5000-byte record forcing REAL SQLite overflow pages!)
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mf-anki-test-'));
+  try {
+    const dbPath = join(tmpDir, 'collection.anki2');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE col (id integer primary key, decks text);
+      CREATE TABLE notes (id integer primary key, guid text, mid integer, mod integer, usn integer, tags text, flds text, sfld text, csum integer, flags integer, data text);
+    `);
+    db.prepare(`INSERT INTO col (id, decks) VALUES (1, ?)`).run(
+      JSON.stringify({ '1': { name: 'Default' }, '2': { name: '考研数据结构精选题' } }),
+    );
+    const ins = db.prepare(`INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data) VALUES (?, 'g', 1, 1, 0, ?, ?, 's', 0, 0, '')`);
+    ins.run(1, ' ds sort ', '快速排序的平均时间复杂度是 {{c1::O(n log n)}}，最坏是 {{c2::O(n^2)}}。\x1f分治思想');
+    const hugeDetail = '红黑树性质详解：' + '节点非红即黑且黑高相等。'.repeat(260);
+    ins.run(2, ' tree rbt ', `红黑树的核心定义是什么？\\(h \\le 2\\log_2(n+1)\\)\x1f${hugeDetail}`);
+    db.close();
+
+    const dbBytes = new Uint8Array(readFileSync(dbPath));
+    const apkgBytes = await buildTestZip([{ name: 'collection.anki2', data: dbBytes, deflate: true }]);
+    const parsedApkg = await parseAnkiApkg(apkgBytes);
+
+    assert.equal(parsedApkg.deckName, '考研数据结构精选题');
+    assert.equal(parsedApkg.cards.length, 2);
+    assert.equal(parsedApkg.cards[0]!.clozeKind, 'text');
+    assert.deepEqual(parsedApkg.cards[0]!.tags, ['ds', 'sort']);
+    assert.equal(parsedApkg.cards[1]!.clozeKind, 'qa');
+    assert.match(parsedApkg.cards[1]!.frontMd, /\$h \\le 2\\log_2\(n\+1\)\$/);
+    assert.ok(parsedApkg.cards[1]!.backMd.length > 2000, 'Must accurately reconstruct SQLite overflow-page payload');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. Anki text export (.txt / .tsv)
+  const txtCards = parseAnkiTextExport(
+    `#separator:tab\n#html:true\n什么是 <b>Dijkstra</b> 算法？\t单源最短路径贪心算法\tgraph algo\n最小生成树算法包括 {{c1::Prim}} 和 {{c2::Kruskal}}\t图论\tgraph`,
+  );
+  assert.equal(txtCards.length, 2);
+  assert.equal(txtCards[0]!.clozeKind, 'qa');
+  assert.match(txtCards[0]!.frontMd, /\*\*Dijkstra\*\*/);
+  assert.equal(txtCards[1]!.clozeKind, 'text');
 });

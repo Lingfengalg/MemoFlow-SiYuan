@@ -17,6 +17,9 @@ import {
 import type { MemoFlowRepository } from '../repository.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ClozeModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
+import { openExternalImportModal } from './ExternalImportModal.js';
+import { mountInlinePdfStage, type InlinePdfStageHandle } from './InlinePdfStage.js';
+import { openKeyboardHelpModal } from './KeyboardHelpModal.js';
 import { renderKnowledgeTreePanel } from './KnowledgeTreePanel.js';
 import { openPdfAutoImportModal } from './PdfAutoImportModal.js';
 import {
@@ -24,6 +27,7 @@ import {
   renderScheduleBoardPanel,
   type ScheduleBoardUiState,
 } from './ScheduleBoardPanel.js';
+import { openSplitMarkdownModal } from './SplitMarkdownModal.js';
 import {
   buildImageOcclusionElement,
   escapeHtml,
@@ -39,18 +43,20 @@ export interface FlowWorkspaceCallbacks {
 
 export type WorkspaceView = 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation';
 type FlowQueueFilter = 'normal' | 'final-drill' | 'leech';
-type ReadingStageMode = 'prose' | 'protyle' | 'markdown';
+type ReadingStageMode = 'prose' | 'pdf' | 'protyle' | 'markdown';
 
 export class FlowWorkspaceController {
   private mode: ReviewSessionMode = 'recommended';
   private queueFilter: FlowQueueFilter = 'normal';
   private readingStageMode: ReadingStageMode = 'prose';
+  private mobileRailOpen = false;
   private activeDiveId: string | null = null;
   private view: WorkspaceView = 'flow';
   private selectedBlockId: string | null = null;
   private revealed = false;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
   private embeddedProtyle: Protyle | null = null;
+  private inlinePdfHandle: InlinePdfStageHandle | null = null;
   private activeReadingScrollEl: HTMLElement | null = null;
   private scheduleUiState: ScheduleBoardUiState = createInitialScheduleBoardState();
   private collapsedTreeIds = new Set<string>();
@@ -86,6 +92,14 @@ export class FlowWorkspaceController {
         // Ignore teardown race
       }
       this.embeddedProtyle = null;
+    }
+    if (this.inlinePdfHandle) {
+      try {
+        this.inlinePdfHandle.destroy();
+      } catch {
+        // Ignore teardown race
+      }
+      this.inlinePdfHandle = null;
     }
     this.activeReadingScrollEl = null;
   }
@@ -125,12 +139,98 @@ export class FlowWorkspaceController {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
         return;
       }
+
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        openKeyboardHelpModal();
+        return;
+      }
+
       const flow = this.repo.getUnifiedFlow({ mode: this.mode, diveId: this.activeDiveId });
       const activeQueue = this.getActiveQueueEntries(flow);
-      const head =
-        (this.selectedBlockId ? activeQueue.find((x) => x.blockId === this.selectedBlockId) : null) ??
-        activeQueue[0];
+      const curIdx = this.selectedBlockId
+        ? activeQueue.findIndex((x) => x.blockId === this.selectedBlockId)
+        : 0;
+      const safeIdx = curIdx >= 0 ? curIdx : 0;
+      const head = activeQueue[safeIdx];
       if (!head) return;
+
+      // J / K queue navigation
+      if (!e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'j' || e.key === 'J')) {
+        if (activeQueue.length > 1) {
+          e.preventDefault();
+          const next = activeQueue[(safeIdx + 1) % activeQueue.length]!;
+          this.selectedBlockId = next.blockId;
+          this.revealed = false;
+          void this.render();
+        }
+        return;
+      }
+      if (!e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'k' || e.key === 'K')) {
+        if (activeQueue.length > 1) {
+          e.preventDefault();
+          const prev = activeQueue[(safeIdx - 1 + activeQueue.length) % activeQueue.length]!;
+          this.selectedBlockId = prev.blockId;
+          this.revealed = false;
+          void this.render();
+        }
+        return;
+      }
+
+      // SuperMemo Alt+ shortcuts (universal across reading & cards)
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'j') {
+          e.preventDefault();
+          void openElementInspectorModal({
+            repo: this.repo,
+            blockId: head.blockId,
+            onFocusBlock: (id) => {
+              this.selectedBlockId = id;
+              this.revealed = false;
+              void this.render();
+            },
+            onOpenBlockInSiYuan: (id) => this.callbacks.onOpenBlock(id),
+            onMutated: () => {
+              this.callbacks.onStateChanged();
+              void this.render();
+            },
+          });
+          return;
+        }
+        if (k === 'p') {
+          e.preventDefault();
+          this.openQuickPriorityDialog(head.node);
+          return;
+        }
+        if (head.stream === 'reading') {
+          if (k === 'x') {
+            e.preventDefault();
+            (this.container.querySelector('#mf-act-extract') as HTMLButtonElement | null)?.click();
+            return;
+          }
+          if (k === 'z') {
+            e.preventDefault();
+            (this.container.querySelector('#mf-act-text-cloze') as HTMLButtonElement | null)?.click();
+            return;
+          }
+          if (k === 'q') {
+            e.preventDefault();
+            (this.container.querySelector('#mf-act-formula-cloze') as HTMLButtonElement | null)?.click();
+            return;
+          }
+          if (k === 's') {
+            e.preventDefault();
+            (this.container.querySelector('#mf-act-split') as HTMLButtonElement | null)?.click();
+            return;
+          }
+          if (k === 'b') {
+            e.preventDefault();
+            (this.container.querySelector('#mf-save-bookmark') as HTMLButtonElement | null)?.click();
+            return;
+          }
+        }
+      }
 
       if (head.stream === 'fsrs') {
         if (e.code === 'Space' && !this.revealed) {
@@ -147,6 +247,36 @@ export class FlowWorkspaceController {
       }
     };
     window.addEventListener('keydown', this.keyHandler);
+  }
+
+  private openQuickPriorityDialog(node: IrNodeRecord): void {
+    const dialog = new Dialog({
+      title: `快速设置优先级 (Alt+P) · ${node.title.slice(0, 24)}`,
+      content: `
+        <div class="mf-modal" style="padding:16px 20px;">
+          <div style="font-size:12px;color:var(--b3-theme-on-surface);margin-bottom:10px;">
+            P0 为绝对置顶，P1~P9 决定排序与阅读间隔倍率 [1.1x~1.5x]：
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;">
+            ${PUSH_QUEUE_PRIORITIES.map(
+              (p) =>
+                `<button class="mf-btn ${node.effectivePriority === p ? 'mf-btn--primary' : ''}" data-qp="${p}" style="justify-content:center;" type="button">P${p}${p === 0 ? ' 顶' : ''}</button>`,
+            ).join('')}
+          </div>
+        </div>
+      `,
+      width: '400px',
+    });
+    dialog.element.querySelectorAll<HTMLButtonElement>('[data-qp]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const p = Number(b.dataset.qp) as PushQueuePriority;
+        await this.repo.setNodePriority(node.blockId, p);
+        showMessage(`已设为 P${p}`);
+        dialog.destroy();
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+    });
   }
 
   private async handleAdvanceReading(blockId: string): Promise<void> {
@@ -201,11 +331,14 @@ export class FlowWorkspaceController {
         </select>
         <button class="mf-btn ${this.view === 'queue' ? 'mf-btn--primary' : ''}" id="mf-btn-queue" type="button">队列与排程 (${flow.queue.length})</button>
         <button class="mf-btn ${this.view === 'tree' ? 'mf-btn--primary' : ''}" id="mf-btn-tree" type="button">知识树与统计</button>
-        <button class="mf-btn mf-btn--primary" id="mf-btn-pdf-auto" type="button">大 PDF 自动拆章</button>
-        <button class="mf-btn ${this.view === 'dives' ? 'mf-btn--primary' : ''}" id="mf-btn-dives" type="button">Dive 专题 (${dives.length})</button>
-        <button class="mf-btn ${this.view === 'drafts' ? 'mf-btn--primary' : ''}" id="mf-btn-drafts" type="button">AI 待审草稿 (${pendingDrafts.length})</button>
+        <button class="mf-btn mf-btn--primary" id="mf-btn-pdf-auto" type="button">大 PDF 拆章</button>
+        <button class="mf-btn" id="mf-btn-ext-import" type="button">EPUB/Anki/网页导入</button>
+        <button class="mf-btn ${this.view === 'dives' ? 'mf-btn--primary' : ''}" id="mf-btn-dives" type="button">Dive (${dives.length})</button>
+        <button class="mf-btn ${this.view === 'drafts' ? 'mf-btn--primary' : ''}" id="mf-btn-drafts" type="button">AI 草稿 (${pendingDrafts.length})</button>
         <button class="mf-btn ${this.view === 'automation' ? 'mf-btn--primary' : ''}" id="mf-btn-auto" type="button">自动化</button>
         <button class="mf-btn" id="mf-btn-postpone" type="button">防崩盘顺延</button>
+        <button class="mf-btn" id="mf-btn-kb" title="SuperMemo 极客快捷键速查 (?)" type="button">⌨</button>
+        ${this.view === 'flow' ? `<button class="mf-btn mf-mobile-queue-toggle" id="mf-btn-mob-rail" type="button">☰ 队列 (${flow.queue.length})</button>` : ''}
       </div>
     `;
     root.appendChild(header);
@@ -248,6 +381,25 @@ export class FlowWorkspaceController {
           void this.render();
         },
       });
+    });
+
+    header.querySelector('#mf-btn-ext-import')!.addEventListener('click', () => {
+      void openExternalImportModal({
+        repo: this.repo,
+        onImported: ({ diveId }) => {
+          if (diveId) this.activeDiveId = diveId;
+          this.view = 'flow';
+          this.callbacks.onStateChanged();
+          void this.render();
+        },
+      });
+    });
+
+    header.querySelector('#mf-btn-kb')!.addEventListener('click', () => openKeyboardHelpModal());
+
+    header.querySelector('#mf-btn-mob-rail')?.addEventListener('click', () => {
+      this.mobileRailOpen = !this.mobileRailOpen;
+      void this.render();
     });
 
     header.querySelector('#mf-btn-dives')!.addEventListener('click', () => {
@@ -371,7 +523,7 @@ export class FlowWorkspaceController {
       activeQueue[0];
 
     const rail = document.createElement('aside');
-    rail.className = 'mf-queue-rail';
+    rail.className = `mf-queue-rail ${this.mobileRailOpen ? 'is-mobile-open' : ''}`;
     rail.innerHTML = `
       <div class="mf-queue-rail-head">
         <span>推送顺序 (${activeQueue.length})</span>
@@ -439,6 +591,7 @@ export class FlowWorkspaceController {
       `;
       btn.addEventListener('click', () => {
         this.selectedBlockId = entry.blockId;
+        this.mobileRailOpen = false;
         this.revealed = false;
         void this.render();
       });
@@ -571,16 +724,24 @@ export class FlowWorkspaceController {
       const readSubBar = document.createElement('div');
       readSubBar.className = 'mf-read-subbar';
       const savedPct = Math.round((node.readingScrollRatio ?? 0) * 100);
+      const hasPdf = Boolean(live.pdfAsset);
+      const activeMode: ReadingStageMode =
+        this.readingStageMode === 'pdf' && !hasPdf ? 'prose' : this.readingStageMode;
       readSubBar.innerHTML = `
         <div class="mf-segmented">
-          <button class="mf-seg-btn ${this.readingStageMode === 'prose' ? 'is-active' : ''}" data-rmode="prose" type="button">纯净渐进阅读</button>
-          <button class="mf-seg-btn ${this.readingStageMode === 'protyle' ? 'is-active' : ''}" data-rmode="protyle" type="button">思源原地编辑 (Protyle)</button>
-          <button class="mf-seg-btn ${this.readingStageMode === 'markdown' ? 'is-active' : ''}" data-rmode="markdown" type="button">Markdown 快改</button>
+          <button class="mf-seg-btn ${activeMode === 'prose' ? 'is-active' : ''}" data-rmode="prose" type="button">纯净渐进阅读</button>
+          ${
+            hasPdf
+              ? `<button class="mf-seg-btn ${activeMode === 'pdf' ? 'is-active' : ''}" data-rmode="pdf" type="button">📄 内嵌 PDF (p.${node.sourceAnchor?.pdfPage ?? 1})</button>`
+              : ''
+          }
+          <button class="mf-seg-btn ${activeMode === 'protyle' ? 'is-active' : ''}" data-rmode="protyle" type="button">思源原地编辑 (Protyle)</button>
+          <button class="mf-seg-btn ${activeMode === 'markdown' ? 'is-active' : ''}" data-rmode="markdown" type="button">Markdown 快改</button>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;">
           <span class="mf-badge mf-tabular" id="mf-read-progress-pill">阅读锚点 ${savedPct}%</span>
           ${node.extractedQuotes?.length ? `<span class="mf-badge" title="正文已用淡色标出你摘录/制卡过的片段">已摘录 ${node.extractedQuotes.length} 处</span>` : ''}
-          <button class="mf-btn" id="mf-save-bookmark" style="padding:3px 9px;font-size:12px;" type="button">🔖 记住当前阅读位置</button>
+          <button class="mf-btn" id="mf-save-bookmark" style="padding:3px 9px;font-size:12px;" type="button">🔖 记住位置 (Alt+B)</button>
         </div>
       `;
       container.appendChild(readSubBar);
@@ -599,7 +760,21 @@ export class FlowWorkspaceController {
         });
       });
 
-      if (this.readingStageMode === 'protyle' && this.callbacks.app) {
+      if (activeMode === 'pdf' && live.pdfAsset) {
+        const pdfHost = document.createElement('div');
+        container.appendChild(pdfHost);
+        this.inlinePdfHandle = mountInlinePdfStage({
+          container: pdfHost,
+          repo: this.repo,
+          node,
+          pdfAssetPath: live.pdfAsset,
+          onExtractText: (txt) => this.openQuickExtractDialog(node.blockId, txt, node.effectivePriority),
+          onMutated: () => {
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
+      } else if (activeMode === 'protyle' && this.callbacks.app) {
         const protyleHost = document.createElement('div');
         protyleHost.className = 'mf-protyle-embed';
         container.appendChild(protyleHost);
@@ -629,7 +804,7 @@ export class FlowWorkspaceController {
         } catch {
           protyleHost.innerHTML = `<div style="padding:14px;font-size:13px;color:var(--b3-theme-on-surface);">嵌入式 Protyle 未能挂载，可切换「Markdown 快改」或点「打开原思源块」。</div>`;
         }
-      } else if (this.readingStageMode === 'markdown') {
+      } else if (activeMode === 'markdown') {
         const editorWrap = document.createElement('div');
         editorWrap.className = 'mf-draft-card';
         editorWrap.innerHTML = `
@@ -706,9 +881,10 @@ export class FlowWorkspaceController {
           <option value="7">延迟 +7天</option>
           <option value="14">延迟 +14天</option>
         </select>
-        <button class="mf-btn" id="mf-act-extract" type="button">原地摘录 (Extract)</button>
-        <button class="mf-btn" id="mf-act-text-cloze" type="button">文本挖空制卡</button>
-        <button class="mf-btn" id="mf-act-formula-cloze" type="button">公式挖空</button>
+        <button class="mf-btn" id="mf-act-extract" type="button">原地摘录 (Alt+X)</button>
+        <button class="mf-btn" id="mf-act-split" type="button">✂ 拆分长文 (Alt+S)</button>
+        <button class="mf-btn" id="mf-act-text-cloze" type="button">文本挖空 (Alt+Z)</button>
+        <button class="mf-btn" id="mf-act-formula-cloze" type="button">公式挖空 (Alt+Q)</button>
         <button class="mf-btn" id="mf-act-image-cloze" type="button">图片遮挡</button>
         <button class="mf-btn" id="mf-act-ai" type="button">发给 AI 伴读</button>
         <button class="mf-btn" id="mf-act-jump" type="button">打开原思源块</button>
@@ -737,6 +913,19 @@ export class FlowWorkspaceController {
       bar.querySelector('#mf-act-extract')!.addEventListener('click', () => {
         const quote = getSelectedOrFull();
         this.openQuickExtractDialog(node.blockId, quote, node.effectivePriority);
+      });
+
+      bar.querySelector('#mf-act-split')!.addEventListener('click', () => {
+        void openSplitMarkdownModal({
+          repo: this.repo,
+          sourceBlockId: node.blockId,
+          onSplitDone: ({ diveId }) => {
+            if (diveId) this.activeDiveId = diveId;
+            this.selectedBlockId = null;
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
       });
 
       bar.querySelector('#mf-act-text-cloze')!.addEventListener('click', () => {
@@ -861,7 +1050,12 @@ export class FlowWorkspaceController {
           this.callbacks.onOpenBlock(node.sourceAnchor?.blockId || node.blockId),
         );
       } else {
-        const previews = previewFsrsIntervals(node.fsrs, Date.now(), this.repo.state.rules.fsrsRequestRetention);
+        const previews = previewFsrsIntervals(
+          node.fsrs,
+          Date.now(),
+          this.repo.state.rules.fsrsRequestRetention,
+          this.repo.state.rules.fsrsCustomWeights,
+        );
         const grid = document.createElement('div');
         grid.className = 'mf-fsrs-grid';
         const labels: Array<{ rating: FsrsRatingValue; title: string; key: string }> = [

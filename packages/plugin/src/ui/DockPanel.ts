@@ -5,6 +5,7 @@ import { escapeHtml } from './render-helpers.js';
 export interface DockPanelCallbacks {
   onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation' }) => void;
   onOpenPdfAutoImport: () => void;
+  onOpenExternalImport: () => void;
   onCaptureCurrentBlock: () => Promise<void>;
 }
 
@@ -86,7 +87,10 @@ export class DockPanelController {
                 </div>`
               : ''
           }
-          <button id="mf-dock-pdf-auto" class="mf-btn" style="width:100%;justify-content:center;" type="button">大 PDF 一键自动拆章入队</button>
+          <div style="display:flex;gap:6px;">
+            <button id="mf-dock-pdf-auto" class="mf-btn" style="flex:1;justify-content:center;font-size:12px;" type="button">大 PDF 拆章</button>
+            <button id="mf-dock-ext-import" class="mf-btn" style="flex:1;justify-content:center;font-size:12px;" type="button">EPUB/Anki</button>
+          </div>
         </div>
 
         <div class="mf-dock-section">
@@ -144,6 +148,7 @@ export class DockPanelController {
     this.container.querySelector('#mf-dock-queue')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'queue' }));
     this.container.querySelector('#mf-dock-tree')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'tree' }));
     this.container.querySelector('#mf-dock-pdf-auto')!.addEventListener('click', () => this.callbacks.onOpenPdfAutoImport());
+    this.container.querySelector('#mf-dock-ext-import')!.addEventListener('click', () => this.callbacks.onOpenExternalImport());
     this.container.querySelector('#mf-dock-anchor')!.addEventListener('click', () => void this.callbacks.onCaptureCurrentBlock());
     this.container.querySelector('#mf-dock-auto-cfg')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'automation' }));
     this.container.querySelector('#mf-dock-autotrack')!.addEventListener('change', async (e) => {

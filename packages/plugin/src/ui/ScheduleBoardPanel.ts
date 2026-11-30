@@ -166,8 +166,44 @@ export function renderScheduleBoardPanel(options: {
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
         <button id="mf-r-save" class="mf-btn mf-btn--primary" type="button">保存并重算队列</button>
       </div>
+      <div style="border-top:1px solid var(--b3-border-color);margin-top:14px;padding-top:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div>
+            <strong>🧠 FSRS-6 个人记忆权重优化器（Anki FSRS Optimizer 等价算法）</strong>
+            <div id="mf-fsrs-opt-msg" style="font-size:12px;color:var(--b3-theme-on-surface);margin-top:2px;">
+              ${
+                rules.fsrsCustomWeights?.length === 21
+                  ? `当前已启用<strong>专属拟合权重</strong>（21 参数，基于你的真实复习轨迹优化）。`
+                  : `当前使用官方 FSRS-6 通用权重（已累计 ${repo.state.reviewLogs.length} 条复习日志，满 20 条跨次复习即可拟合个人曲线）。`
+              }
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button id="mf-fsrs-opt-run" class="mf-btn mf-btn--primary" type="button">拟合我的专属权重</button>
+            ${
+              rules.fsrsCustomWeights?.length === 21
+                ? `<button id="mf-fsrs-opt-reset" class="mf-btn" type="button">恢复默认权重</button>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
     `;
     container.appendChild(drawer);
+
+    drawer.querySelector('#mf-fsrs-opt-run')!.addEventListener('click', async () => {
+      const res = await repo.applyPersonalFsrsOptimization(20);
+      const msgEl = drawer.querySelector('#mf-fsrs-opt-msg');
+      if (msgEl) msgEl.textContent = res.summary;
+      showMessage(res.summary, 5000);
+      if (res.canOptimize) options.onMutated();
+    });
+
+    drawer.querySelector('#mf-fsrs-opt-reset')?.addEventListener('click', async () => {
+      await repo.resetPersonalFsrsWeights();
+      showMessage('已恢复官方 FSRS-6 默认权重');
+      options.onMutated();
+    });
 
     drawer.querySelector('#mf-r-save')!.addEventListener('click', async () => {
       const dailyReadingBudget = Math.max(1, Number((drawer.querySelector('#mf-r-read-budget') as HTMLInputElement).value) || 12);
