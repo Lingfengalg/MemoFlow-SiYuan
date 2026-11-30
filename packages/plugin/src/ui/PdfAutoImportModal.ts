@@ -6,6 +6,7 @@ import {
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
 import { parsePdfToChapterPlan } from '../pdf-parser.js';
+import { buildSplitPdfFileName, PdfPhysicalSplitter } from '../pdf-splitter.js';
 import { escapeHtml } from './render-helpers.js';
 
 export async function openPdfAutoImportModal(options: {
@@ -68,6 +69,8 @@ export async function openPdfAutoImportModal(options: {
       </div>
 
       <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:13px;">
+        <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-split" type="checkbox" checked /> <strong>物理切分每章为独立小 PDF（大书秒开、同步快）</strong></label>
+        <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-keepfull" type="checkbox" /> 同时上传完整大 PDF 原文件（取消可省几百 MB 重复体积）</label>
         <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-summary" type="checkbox" checked /> 自动提取每章首页文本摘要</label>
         <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-dive" type="checkbox" checked /> 自动创建本书 Dive 深潜专题</label>
         <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-watch" type="checkbox" checked /> 自动监控本书新增笔记入队</label>
@@ -97,6 +100,8 @@ export async function openPdfAutoImportModal(options: {
   const pEndInput = root.querySelector('#mf-pdf-pend') as HTMLInputElement;
   const staggerInput = root.querySelector('#mf-pdf-stagger') as HTMLInputElement;
   const chunkInput = root.querySelector('#mf-pdf-chunk') as HTMLInputElement;
+  const splitChk = root.querySelector('#mf-pdf-split') as HTMLInputElement;
+  const keepFullChk = root.querySelector('#mf-pdf-keepfull') as HTMLInputElement;
   const summaryChk = root.querySelector('#mf-pdf-summary') as HTMLInputElement;
   const diveChk = root.querySelector('#mf-pdf-dive') as HTMLInputElement;
   const watchChk = root.querySelector('#mf-pdf-watch') as HTMLInputElement;
@@ -108,7 +113,8 @@ export async function openPdfAutoImportModal(options: {
 
   let parsedPlan: PdfChapterPlan | null = null;
   let resolvedPdfAssetPath = '';
-  let uploadedFileBytes: Uint8Array | null = null;
+  let sourcePdfBytes: Uint8Array | null = null;
+  let isLocalFile = false;
   let uploadedFileName = '';
 
   fileInput.addEventListener('change', async () => {
@@ -116,7 +122,9 @@ export async function openPdfAutoImportModal(options: {
     if (!f) return;
     existingSelect.value = '';
     uploadedFileName = f.name;
-    uploadedFileBytes = new Uint8Array(await f.arrayBuffer());
+    sourcePdfBytes = new Uint8Array(await f.arrayBuffer());
+    isLocalFile = true;
+    resolvedPdfAssetPath = '';
     if (!titleInput.value.trim()) {
       titleInput.value = f.name.replace(/\.pdf$/i, '');
     }
@@ -125,7 +133,8 @@ export async function openPdfAutoImportModal(options: {
 
   existingSelect.addEventListener('change', () => {
     if (!existingSelect.value) return;
-    uploadedFileBytes = null;
+    sourcePdfBytes = null;
+    isLocalFile = false;
     resolvedPdfAssetPath = existingSelect.value;
     if (!titleInput.value.trim()) {
       const base = existingSelect.value.split('/').pop()?.replace(/\.pdf$/i, '') ?? '';
@@ -138,11 +147,12 @@ export async function openPdfAutoImportModal(options: {
     commitBtn.disabled = true;
     try {
       let bytes: Uint8Array;
-      if (uploadedFileBytes) {
-        bytes = uploadedFileBytes;
+      if (sourcePdfBytes && isLocalFile) {
+        bytes = sourcePdfBytes;
       } else if (existingSelect.value) {
         statusEl.textContent = '正在从思源读取 PDF 文件...';
         bytes = await options.repo.api.getFileBinary(existingSelect.value);
+        sourcePdfBytes = bytes;
       } else {
         showMessage('请先选择一个本地 PDF 或思源已有 PDF', 3000, 'error');
         return;
@@ -190,10 +200,44 @@ export async function openPdfAutoImportModal(options: {
     commitBtn.disabled = true;
     parseBtn.disabled = true;
     try {
-      let pdfPath = resolvedPdfAssetPath;
-      if (uploadedFileBytes) {
-        statusEl.textContent = '正在上传 PDF 到思源 assets 目录...';
-        pdfPath = await options.repo.api.uploadPdfAsset(uploadedFileName || `${parsedPlan.bookTitle}.pdf`, uploadedFileBytes);
+      const checkedIndices = [...previewEl.querySelectorAll<HTMLInputElement>('input[data-sec-idx]:checked')].map(
+        (el) => Number(el.dataset.secIdx),
+      );
+      if (checkedIndices.length === 0) {
+        showMessage('请至少勾选一个章节', 3000, 'error');
+        commitBtn.disabled = false;
+        parseBtn.disabled = false;
+        return;
+      }
+
+      const checkedSet = new Set(checkedIndices);
+      const selectedSections = parsedPlan.sections.filter((s) => checkedSet.has(s.index));
+
+      // 1. Optional physical PDF splitting per chapter/section!
+      const sectionPdfAssetPaths: Record<number, string> = {};
+      if (splitChk.checked && sourcePdfBytes) {
+        statusEl.textContent = '正在加载 PDF 物理切分引擎...';
+        const splitter = await PdfPhysicalSplitter.fromBytes(sourcePdfBytes);
+        for (let i = 0; i < selectedSections.length; i++) {
+          const sec = selectedSections[i]!;
+          statusEl.textContent = `正在物理切分并上传小 PDF (${i + 1}/${selectedSections.length})：${sec.title} (p.${sec.pageStart}-${sec.pageEnd})...`;
+          const partBytes = await splitter.extractRange(sec.pageStart, sec.pageEnd);
+          const partFileName = buildSplitPdfFileName(
+            parsedPlan.bookTitle,
+            i,
+            sec.title,
+            sec.pageStart,
+            sec.pageEnd,
+          );
+          sectionPdfAssetPaths[sec.index] = await options.repo.api.uploadPdfAsset(partFileName, partBytes);
+        }
+      }
+
+      // 2. Upload full monolith PDF ONLY if user didn't split OR explicitly checked keepFull
+      let pdfPath: string | null = resolvedPdfAssetPath || null;
+      if (isLocalFile && sourcePdfBytes && (!splitChk.checked || keepFullChk.checked)) {
+        statusEl.textContent = '正在上传完整原书 PDF 到思源 assets 目录...';
+        pdfPath = await options.repo.api.uploadPdfAsset(uploadedFileName || `${parsedPlan.bookTitle}.pdf`, sourcePdfBytes);
       }
 
       let notebookId = nbSelect.value;
@@ -203,13 +247,10 @@ export async function openPdfAutoImportModal(options: {
         notebookId = nb.id;
       }
 
-      const checkedIndices = [...previewEl.querySelectorAll<HTMLInputElement>('input[data-sec-idx]:checked')].map(
-        (el) => Number(el.dataset.secIdx),
-      );
-
       const res = await options.repo.autoImportPdfBook({
         notebookId,
         pdfAssetPath: pdfPath,
+        sectionPdfAssetPaths: splitChk.checked ? sectionPdfAssetPaths : undefined,
         plan: parsedPlan,
         selectedSectionIndices: checkedIndices,
         createDive: diveChk.checked,
@@ -219,7 +260,9 @@ export async function openPdfAutoImportModal(options: {
         },
       });
 
-      showMessage(`全自动导入完成！已生成 ${res.createdSectionDocIds.length} 篇章节并创建 Dive 专题`);
+      showMessage(
+        `全自动导入完成！已生成 ${res.createdSectionDocIds.length} 篇章节${splitChk.checked ? '（每章均已物理切分为独立小 PDF）' : ''}并创建 Dive 专题`,
+      );
       dialog.destroy();
       options.onImported({
         rootDocId: res.rootDocId,

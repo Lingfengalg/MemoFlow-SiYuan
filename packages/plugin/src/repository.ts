@@ -754,7 +754,8 @@ export class MemoFlowRepository {
    */
   public async autoImportPdfBook(input: {
     notebookId: string;
-    pdfAssetPath: string;
+    pdfAssetPath?: string | null;
+    sectionPdfAssetPaths?: Record<number, string>;
     plan: PdfChapterPlan;
     selectedSectionIndices?: number[];
     createDive?: boolean;
@@ -778,31 +779,42 @@ export class MemoFlowRepository {
       throw new Error('请至少保留一个章节用于导入');
     }
 
+    const splitCount = sections.filter((s) => Boolean(input.sectionPdfAssetPaths?.[s.index])).length;
     const safeBookPath = input.plan.bookTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || 'PDF教材';
-    const rootMd = [
+    const rootMdLines = [
       `# ${input.plan.bookTitle}`,
       '',
-      `> 原书 PDF：[打开完整 PDF（共 ${input.plan.totalPages} 页）](${input.pdfAssetPath})`,
+    ];
+    if (input.pdfAssetPath) {
+      rootMdLines.push(`> 完整原书 PDF：[打开完整 PDF（共 ${input.plan.totalPages} 页）](${input.pdfAssetPath})`);
+    }
+    if (splitCount > 0) {
+      rootMdLines.push(`> 物理切分：已自动切分为 **${splitCount} 个独立章节小 PDF**（每章单独打开秒开、跨端同步更轻快）`);
+    }
+    rootMdLines.push(
       `> 拆分模式：${input.plan.strategy === 'outline' ? '自动解析 PDF 目录' : '自动分页切片'} · 共 ${sections.length} 个渐进学习小节`,
       '',
       '## 章节学习排程总览',
       '',
-      ...sections.map(
-        (s, idx) =>
-          `${idx + 1}. **${s.title}**（p.${s.pageStart}–${s.pageEnd} · P${s.priority} · ${s.staggerOffsetDays === 0 ? '今日开始' : `+${s.staggerOffsetDays}天后推送`}）`,
-      ),
-    ].join('\n');
+      ...sections.map((s, idx) => {
+        const sp = input.sectionPdfAssetPaths?.[s.index];
+        const pdfLink = sp ? ` · [独立 PDF](${sp})` : '';
+        return `${idx + 1}. **${s.title}**（p.${s.pageStart}–${s.pageEnd} · P${s.priority} · ${s.staggerOffsetDays === 0 ? '今日开始' : `+${s.staggerOffsetDays}天后推送`}${pdfLink}）`;
+      }),
+    );
 
-    const rootDocId = await this.api.createDocWithMd(input.notebookId, `/${safeBookPath}`, rootMd);
+    const rootDocId = await this.api.createDocWithMd(input.notebookId, `/${safeBookPath}`, rootMdLines.join('\n'));
     const createdSectionDocIds: string[] = [];
 
     for (let i = 0; i < sections.length; i++) {
       const s = sections[i]!;
       input.onProgress?.(i + 1, sections.length, s.title);
+      const splitPdfAssetPath = input.sectionPdfAssetPaths?.[s.index] ?? null;
       const safeSecName = `${String(i + 1).padStart(2, '0')}_${s.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 56)}`;
       const secMd = renderPdfSectionDocumentMarkdown({
         bookTitle: input.plan.bookTitle,
-        pdfAssetPath: input.pdfAssetPath,
+        pdfAssetPath: input.pdfAssetPath ?? null,
+        splitPdfAssetPath,
         section: s,
       });
       const secDocId = await this.api.createDocWithMd(
@@ -837,8 +849,8 @@ export class MemoFlowRepository {
           notebookId: input.notebookId,
           docId: secDocId,
           blockId: secDocId,
-          pdfAsset: input.pdfAssetPath,
-          pdfPage: s.pageStart,
+          pdfAsset: splitPdfAssetPath ?? input.pdfAssetPath ?? null,
+          pdfPage: splitPdfAssetPath ? 1 : s.pageStart,
         },
       };
 
@@ -851,7 +863,7 @@ export class MemoFlowRepository {
       const dive = await this.createDive(
         input.plan.bookTitle,
         [rootDocId, ...createdSectionDocIds],
-        `自动拆分自 ${input.pdfAssetPath}（共 ${sections.length} 节）`,
+        `自动拆分自《${input.plan.bookTitle}》（共 ${sections.length} 节${splitCount > 0 ? `，含 ${splitCount} 个独立章节 PDF` : ''}）`,
         nowMs,
       );
       diveId = dive.id;

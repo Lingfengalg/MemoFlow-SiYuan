@@ -173,17 +173,24 @@ export function buildPdfChapterPlan(input: BuildPdfChapterPlanInput): PdfChapter
 
 export function renderPdfSectionDocumentMarkdown(input: {
   bookTitle: string;
-  pdfAssetPath: string;
+  pdfAssetPath?: string | null;
+  splitPdfAssetPath?: string | null;
   section: PlannedPdfSection;
 }): string {
-  const { bookTitle, pdfAssetPath, section } = input;
+  const { bookTitle, pdfAssetPath, splitPdfAssetPath, section } = input;
+  const pageCount = Math.max(1, section.pageEnd - section.pageStart + 1);
   const lines = [
     `# ${section.title}`,
     '',
-    `> 教材：《${bookTitle}》 · 页码范围：**第 ${section.pageStart}–${section.pageEnd} 页** · 初始优先级：**P${section.priority}**`,
-    `> [打开原书 PDF（第 ${section.pageStart} 页）](${pdfAssetPath})`,
-    '',
+    `> 教材：《${bookTitle}》 · 原书页码：**第 ${section.pageStart}–${section.pageEnd} 页（共 ${pageCount} 页）** · 初始优先级：**P${section.priority}**`,
   ];
+  if (splitPdfAssetPath) {
+    lines.push(`> [本章独立切分 PDF（${pageCount} 页，点击秒开）](${splitPdfAssetPath})`);
+  }
+  if (pdfAssetPath) {
+    lines.push(`> [打开完整原书 PDF（原书第 ${section.pageStart} 页）](${pdfAssetPath})`);
+  }
+  lines.push('');
   if (section.leadSummary) {
     lines.push(
       `## 本节首页自动摘要（p.${section.pageStart}）`,
@@ -195,11 +202,11 @@ export function renderPdfSectionDocumentMarkdown(input: {
   lines.push(
     '## 核心直觉与定理摘录',
     '',
-    '- （阅读左侧 PDF 时，直接把框选的公式图、几何图或重点段粘贴到这里）',
+    '- （左侧分屏打开本章独立 PDF，框选公式图/几何图直接贴到这里）',
     '',
     '## 卡壳点与 AI 伴读提问',
     '',
-    '- （开启自动跟随后，把光标停在任意卡壳段落或截图上，直接向 Antigravity 提问即可）',
+    '- （开启自动跟随后，把光标停在任意卡壳段落或截图上，直接向 Antigravity / agy 提问即可）',
     '',
   );
   return lines.join('\n');

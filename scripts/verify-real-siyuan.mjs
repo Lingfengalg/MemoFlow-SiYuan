@@ -114,6 +114,19 @@ cpSync(
 );
 const { parsePdfToChapterPlan } = await import(`file://${pdfParserBundlePath.replace(/\\/g, '/')}`);
 
+const pdfSplitterBundlePath = join(workDir, 'pdf-splitter.mjs');
+await esbuild.build({
+  entryPoints: [join(repoRoot, 'packages/plugin/src/pdf-splitter.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: ['node20'],
+  outfile: pdfSplitterBundlePath,
+});
+const { PdfPhysicalSplitter, buildSplitPdfFileName } = await import(
+  `file://${pdfSplitterBundlePath.replace(/\\/g, '/')}`
+);
+
 /** Builds a minimal valid 3-page PDF with real embedded Outlines (bookmarks) and readable text streams */
 function buildSampleTextbookPdf() {
   const objects = [];
@@ -397,15 +410,39 @@ try {
   assert.match(plan.sections[0].leadSummary, /Vectors and Linear Combinations/i);
   assert.match(plan.sections[2].leadSummary, /Eigenvalues and Eigenvectors/i);
 
+  // Physically split EVERY chapter into its own standalone PDF and upload ONLY the split PDFs (zero monolith bloat!)
+  const splitter = await PdfPhysicalSplitter.fromBytes(fetchedPdfBytes);
+  assert.equal(splitter.totalPages, 3);
+  const sectionPdfAssetPaths = {};
+  for (let i = 0; i < plan.sections.length; i++) {
+    const s = plan.sections[i];
+    const partBytes = await splitter.extractRange(s.pageStart, s.pageEnd);
+    const partName = buildSplitPdfFileName(plan.bookTitle, i, s.title, s.pageStart, s.pageEnd);
+    sectionPdfAssetPaths[s.index] = await api.uploadPdfAsset(partName, partBytes);
+  }
+
+  // Verify Chapter 2's physically split PDF downloaded back from real SiYuan has EXACTLY 1 page and Chapter 2 text ONLY!
+  const ch2SplitBytes = await api.getFileBinary(sectionPdfAssetPaths[1]);
+  const ch2Parsed = await parsePdfToChapterPlan(ch2SplitBytes, {
+    bookTitle: 'Ch2 Split Verification',
+    extractSummaries: true,
+  });
+  assert.equal(ch2Parsed.totalPages, 1, 'Physically split Chapter 2 PDF must have exactly 1 page');
+  assert.match(ch2Parsed.sections[0].leadSummary, /Solving Linear Equations/i);
+  assert.doesNotMatch(ch2Parsed.sections[0].leadSummary, /Eigenvalues/i);
+
   const imported = await repo.autoImportPdfBook({
     notebookId,
-    pdfAssetPath: uploadedPdfPath,
+    pdfAssetPath: null,
+    sectionPdfAssetPaths,
     plan,
     createDive: true,
     watchBook: true,
   });
   assert.equal(imported.createdSectionDocIds.length, 3);
   assert.ok(imported.diveId, 'Auto PDF import must create dedicated book Dive');
+  assert.equal(repo.state.nodes[imported.createdSectionDocIds[1]].sourceAnchor.pdfAsset, sectionPdfAssetPaths[1]);
+  assert.equal(repo.state.nodes[imported.createdSectionDocIds[1]].sourceAnchor.pdfPage, 1);
 
   // Auto-Enroll Sweep: watch notebook -> create new user doc -> runAutomationSweep picks it up automatically
   const watchNb = await api.createNotebook('自动入队测试本');
@@ -435,10 +472,11 @@ try {
   const restored = await repo.undoLastPostpone();
   assert.equal(restored, sweep.autoPostponedCount, 'Auto-postpone must remain 1-click undoable');
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.2.0 AUTOMATION) PASSED!', {
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.3.0 PHYSICAL PDF SPLIT) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,
+    splitChapterPdfsVerified: Object.keys(sectionPdfAssetPaths).length,
     autoEnrolled: sweep.autoEnrolledIds.length,
     autoPostponedAndUndone: sweep.autoPostponedCount,
     todayScore: progress.todayScore,
