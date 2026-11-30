@@ -109,6 +109,84 @@ export class SiYuanKernelClient implements SiYuanApiTransport {
     }
   }
 
+  public async getFileBinary(path: string): Promise<Uint8Array> {
+    const normalized = path.startsWith('/data/') ? path : `/data/${path.replace(/^\/+/, '')}`;
+    const resp = await fetch(`${this.baseUrl}/api/file/getFile`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ path: normalized }),
+    });
+    if (!resp.ok || resp.status === 202) {
+      throw new Error(`无法读取思源文件 ${normalized} (HTTP ${resp.status})`);
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.byteLength < 5) {
+      throw new Error(`思源文件 ${normalized} 为空或不存在`);
+    }
+    return buf;
+  }
+
+  public async uploadPdfAsset(fileName: string, bytes: Uint8Array): Promise<string> {
+    const safeName = fileName.replace(/[\\/:*?"<>|]/g, '_');
+    const finalName = safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const form = new FormData();
+    form.append('assetsDirPath', '/assets/');
+    form.append('file[]', new Blob([copy.buffer], { type: 'application/pdf' }), finalName);
+    const resp = await fetch(`${this.baseUrl}/api/asset/upload`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: form,
+    });
+    if (!resp.ok) throw new Error(`上传 PDF 失败 HTTP ${resp.status}`);
+    const json = (await resp.json()) as KernelEnvelope<{ succMap?: Record<string, string>; errFiles?: string[] }>;
+    if (json.code !== 0) throw new Error(`上传 PDF 失败 (${json.code}): ${json.msg}`);
+    const succ = json.data?.succMap ?? {};
+    const uploadedPath = Object.values(succ)[0];
+    if (!uploadedPath) throw new Error('思源未返回上传后的 PDF 资源路径');
+    return uploadedPath.replace(/^\/+/, '');
+  }
+
+  public async listPdfAssets(): Promise<string[]> {
+    try {
+      const entries = await this.postJson<Array<{ name: string; isDir: boolean }> | null>('/api/file/readDir', {
+        path: '/data/assets',
+      });
+      return (entries ?? [])
+        .filter((e) => !e.isDir && e.name.toLowerCase().endsWith('.pdf'))
+        .map((e) => `assets/${e.name}`)
+        .sort();
+    } catch {
+      return [];
+    }
+  }
+
+  public async createNotebook(name: string): Promise<SiYuanNotebook> {
+    const data = await this.postJson<{ notebook: SiYuanNotebook }>('/api/notebook/createNotebook', { name });
+    return data.notebook;
+  }
+
+  public async createDocWithMd(notebookId: string, path: string, markdown: string): Promise<string> {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        const docId = await this.postJson<string>('/api/filetree/createDocWithMd', {
+          notebook: notebookId,
+          path,
+          markdown,
+        });
+        if (docId) return docId;
+      } catch (err) {
+        if (String(err).includes('not ready')) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`创建思源文档失败（${path}）：文档索引未就绪`);
+  }
+
   public async listNotebooks(): Promise<SiYuanNotebook[]> {
     const data = await this.postJson<{ notebooks: SiYuanNotebook[] }>('/api/notebook/lsNotebooks', {});
     return (data?.notebooks ?? []).filter((n) => !n.closed);

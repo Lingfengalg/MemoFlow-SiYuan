@@ -191,6 +191,34 @@ export const DEFAULT_ACTIVITY_SCORES: Readonly<Record<ActivityEventType, number>
   focus_chunk: 5,
 });
 
+export interface AutomationConfig {
+  /** Automatically sync active SiYuan block/selection/images to Antigravity MCP anchor */
+  autoTrackAnchor: boolean;
+  /** Debounce delay for auto-tracking anchor in ms */
+  autoTrackDebounceMs: number;
+  /** Notebook IDs whose new documents/excerpts are automatically enrolled into MemoFlow */
+  watchedNotebookIds: string[];
+  /** Specific root document IDs whose new sub-documents/blocks are automatically enrolled */
+  watchedRootDocIds: string[];
+  /** Default priority for auto-enrolled notes when no parent priority exists */
+  autoEnrollDefaultPriority: PushQueuePriority;
+  /** Automatically run gentle postpone once per study day when low-priority backlog exceeds threshold */
+  autoPostponeEnabled: boolean;
+  autoPostponeThreshold: number;
+  lastAutoPostponeDayKey: string | null;
+}
+
+export const DEFAULT_AUTOMATION_CONFIG: Readonly<AutomationConfig> = Object.freeze({
+  autoTrackAnchor: true,
+  autoTrackDebounceMs: 900,
+  watchedNotebookIds: [],
+  watchedRootDocIds: [],
+  autoEnrollDefaultPriority: 4,
+  autoPostponeEnabled: true,
+  autoPostponeThreshold: 25,
+  lastAutoPostponeDayKey: null,
+});
+
 export const DEFAULT_UNIFIED_FLOW_RULES: Readonly<UnifiedFlowRules> = Object.freeze({
   defaultPriority: 5,
   queueMixRatio: Object.freeze({ reading: 1, fsrs: 5 }),

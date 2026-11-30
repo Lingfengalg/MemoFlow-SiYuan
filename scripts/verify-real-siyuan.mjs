@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -98,6 +98,71 @@ await esbuild.build({
   outfile: apiBundlePath,
 });
 const { SiYuanKernelClient } = await import(`file://${apiBundlePath.replace(/\\/g, '/')}`);
+
+const pdfParserBundlePath = join(workDir, 'pdf-parser.mjs');
+await esbuild.build({
+  entryPoints: [join(repoRoot, 'packages/plugin/src/pdf-parser.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: ['node20'],
+  outfile: pdfParserBundlePath,
+});
+cpSync(
+  join(repoRoot, 'node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs'),
+  join(workDir, 'pdf.worker.mjs'),
+);
+const { parsePdfToChapterPlan } = await import(`file://${pdfParserBundlePath.replace(/\\/g, '/')}`);
+
+/** Builds a minimal valid 3-page PDF with real embedded Outlines (bookmarks) and readable text streams */
+function buildSampleTextbookPdf() {
+  const objects = [];
+  const addObj = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+  const catalogId = addObj(''); // 1
+  const pagesId = addObj(''); // 2
+  const fontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'); // 3
+  const pageContents = [
+    'Chapter 1 Vectors and Linear Combinations: the heart of linear algebra.',
+    'Chapter 2 Solving Linear Equations: Gaussian elimination and matrices.',
+    'Chapter 3 Eigenvalues and Eigenvectors: Ax equals lambda x.',
+  ];
+  const pageIds = [];
+  for (const txt of pageContents) {
+    const stream = `BT /F1 12 Tf 40 720 Td (${txt}) Tj ET`;
+    const cId = addObj(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
+    const pId = addObj(
+      `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${cId} 0 R >>`,
+    );
+    pageIds.push(pId);
+  }
+  const outlinesId = addObj('');
+  const o1 = addObj('');
+  const o2 = addObj('');
+  const o3 = addObj('');
+  objects[outlinesId - 1] = `<< /Type /Outlines /First ${o1} 0 R /Last ${o3} 0 R /Count 3 >>`;
+  objects[o1 - 1] = `<< /Title (Chapter 1 Vectors) /Parent ${outlinesId} 0 R /Next ${o2} 0 R /Dest [${pageIds[0]} 0 R /Fit] >>`;
+  objects[o2 - 1] = `<< /Title (Chapter 2 Linear Equations) /Parent ${outlinesId} 0 R /Prev ${o1} 0 R /Next ${o3} 0 R /Dest [${pageIds[1]} 0 R /Fit] >>`;
+  objects[o3 - 1] = `<< /Title (Chapter 3 Eigenvalues) /Parent ${outlinesId} 0 R /Prev ${o2} 0 R /Dest [${pageIds[2]} 0 R /Fit] >>`;
+  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
+  objects[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R /Outlines ${outlinesId} 0 R >>`;
+
+  let out = '%PDF-1.4\n';
+  const offsets = [0];
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(Buffer.byteLength(out, 'utf8'));
+    out += `${i + 1} 0 obj\n${objects[i]}\nendobj\n`;
+  }
+  const xrefPos = Buffer.byteLength(out, 'utf8');
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, 'utf8'));
+}
 
 const port = await getFreePort();
 const token = 'mf_real_e2e_token_2026';
@@ -312,10 +377,70 @@ try {
   assert.equal(progress.totalTrackedNodes, 5);
   assert.equal(progress.dives.length, 1);
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS PASSED!', {
+  // 7. v0.2.0 Automation E2E: Real multi-page PDF upload -> outline + first-page text extraction -> autoImportPdfBook -> Auto-Enroll Sweep -> Auto-Postpone Sweep + Undo
+  const pdfBytes = buildSampleTextbookPdf();
+  const uploadedPdfPath = await api.uploadPdfAsset('LinearAlgebraIntro.pdf', pdfBytes);
+  assert.match(uploadedPdfPath, /^assets\/.*\.pdf$/i);
+
+  const fetchedPdfBytes = await api.getFileBinary(uploadedPdfPath);
+  const plan = await parsePdfToChapterPlan(fetchedPdfBytes, {
+    bookTitle: '线性代数导论',
+    startPriority: 2,
+    endPriority: 6,
+    staggerDaysPerSection: 1,
+    immediateDueCount: 1,
+    extractSummaries: true,
+  });
+  assert.equal(plan.strategy, 'outline', 'Should detect real PDF embedded outline bookmarks');
+  assert.equal(plan.totalPages, 3);
+  assert.equal(plan.sections.length, 3);
+  assert.match(plan.sections[0].leadSummary, /Vectors and Linear Combinations/i);
+  assert.match(plan.sections[2].leadSummary, /Eigenvalues and Eigenvectors/i);
+
+  const imported = await repo.autoImportPdfBook({
+    notebookId,
+    pdfAssetPath: uploadedPdfPath,
+    plan,
+    createDive: true,
+    watchBook: true,
+  });
+  assert.equal(imported.createdSectionDocIds.length, 3);
+  assert.ok(imported.diveId, 'Auto PDF import must create dedicated book Dive');
+
+  // Auto-Enroll Sweep: watch notebook -> create new user doc -> runAutomationSweep picks it up automatically
+  const watchNb = await api.createNotebook('自动入队测试本');
+  await repo.updateAutomation({
+    watchedNotebookIds: [watchNb.id],
+    autoPostponeEnabled: true,
+    autoPostponeThreshold: 2,
+    lastAutoPostponeDayKey: null,
+  });
+  const autoDocId = await api.createDocWithMd(watchNb.id, '/自动捕获笔记', '# 投影矩阵直觉\n\n无需手动点入队。');
+  // Wait briefly for SQLite indexer
+  for (let i = 0; i < 20; i++) {
+    if (await api.getBlockById(autoDocId)) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  // Make 2 low-priority nodes overdue so Auto-Postpone triggers cleanly
+  const pastMs = Date.now() - 3 * 86_400_000;
+  for (const secId of imported.createdSectionDocIds.slice(1)) {
+    repo.state.nodes[secId].effectivePriority = 6;
+    repo.state.nodes[secId].dueAt = pastMs;
+  }
+  await repo.saveState();
+
+  const sweep = await repo.runAutomationSweep();
+  assert.ok(sweep.autoEnrolledIds.includes(autoDocId), 'Auto-Enroll sweep must pick up new doc in watched notebook');
+  assert.ok(sweep.autoPostponedCount >= 2, `Expected auto-postpone >= 2 low-priority items, got ${sweep.autoPostponedCount}`);
+  const restored = await repo.undoLastPostpone();
+  assert.equal(restored, sweep.autoPostponedCount, 'Auto-postpone must remain 1-click undoable');
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.2.0 AUTOMATION) PASSED!', {
     notebookId,
     docId,
-    trackedNodes: progress.totalTrackedNodes,
+    pdfSectionsCreated: imported.createdSectionDocIds.length,
+    autoEnrolled: sweep.autoEnrolledIds.length,
+    autoPostponedAndUndone: sweep.autoPostponedCount,
     todayScore: progress.todayScore,
     pngBytesVerified: mcpAnchor.images[0].bytes,
   });

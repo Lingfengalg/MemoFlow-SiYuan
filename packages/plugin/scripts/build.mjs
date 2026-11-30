@@ -31,9 +31,13 @@ await esbuild.build({
   sourcemap: false,
 });
 
-// 2. Copy manifest, i18n, and READMEs
+// 2. Copy manifest, i18n, pdf.js worker, and READMEs
 cpSync(join(pkgRoot, 'plugin.json'), join(distDir, 'plugin.json'));
 cpSync(join(pkgRoot, 'src/i18n'), join(distDir, 'i18n'), { recursive: true });
+const pdfWorkerSrc = join(repoRoot, 'node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs');
+if (existsSync(pdfWorkerSrc)) {
+  cpSync(pdfWorkerSrc, join(distDir, 'pdf.worker.min.mjs'));
+}
 if (existsSync(join(repoRoot, 'README.md'))) {
   cpSync(join(repoRoot, 'README.md'), join(distDir, 'README.md'));
   cpSync(join(repoRoot, 'README.md'), join(distDir, 'README.zh-CN.md'));

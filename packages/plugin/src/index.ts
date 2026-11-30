@@ -14,6 +14,7 @@ import { MemoFlowRepository } from './repository.js';
 import { FlowWorkspaceController } from './ui/FlowWorkspace.js';
 import { DockPanelController } from './ui/DockPanel.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ui/ClozeModal.js';
+import { openPdfAutoImportModal } from './ui/PdfAutoImportModal.js';
 
 const FLOW_TAB_TYPE = 'memoflow_flow_tab';
 const DOCK_TYPE = 'memoflow_dock';
@@ -28,6 +29,45 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
   private isMobile = false;
   private dockController: DockPanelController | null = null;
   private flowControllers = new Set<FlowWorkspaceController>();
+  private autoTrackTimer: number | null = null;
+  private autoSweepTimer: number | null = null;
+  private lastTrackedSignature = '';
+
+  private scheduleAutoTrack = () => {
+    if (!this.repo?.state?.automation?.autoTrackAnchor) return;
+    if (this.autoTrackTimer !== null) window.clearTimeout(this.autoTrackTimer);
+    const delay = Math.max(400, this.repo.state.automation.autoTrackDebounceMs || 900);
+    this.autoTrackTimer = window.setTimeout(() => {
+      this.autoTrackTimer = null;
+      void this.runAutoTrackOnce();
+    }, delay);
+  };
+
+  private onProtyleActivity = () => {
+    this.scheduleAutoTrack();
+  };
+
+  private onDocumentPointerOrKey = (e: Event) => {
+    const target = e.target as HTMLElement | null;
+    if (!target || !target.closest('.protyle-wysiwyg')) return;
+    this.scheduleAutoTrack();
+  };
+
+  private async runAutoTrackOnce(): Promise<void> {
+    if (!this.repo.state.automation.autoTrackAnchor) return;
+    const blockId = this.getCurrentCursorBlockId();
+    if (!blockId) return;
+    const sel = window.getSelection()?.toString().trim() ?? '';
+    const sig = `${blockId}::${sel.slice(0, 120)}`;
+    if (sig === this.lastTrackedSignature) return;
+    this.lastTrackedSignature = sig;
+    try {
+      await this.repo.captureReadingAnchor(blockId, { selectedText: sel || undefined });
+      await this.dockController?.render();
+    } catch {
+      // Non-fatal background sync
+    }
+  }
 
   private onBlockIconClick = (e: CustomEvent) => {
     const detail = e.detail as {
@@ -117,7 +157,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
           onStateChanged: () => void this.refreshAllViews(),
         });
         this.flowControllers.add(ctrl);
-        const initData = (custom.data ?? {}) as { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' };
+        const initData = (custom.data ?? {}) as { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' | 'automation' };
         void ctrl.mount(initData);
         custom.destroy = () => {
           ctrl.destroy();
@@ -139,6 +179,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       init: (dock) => {
         this.dockController = new DockPanelController(dock.element as HTMLElement, this.repo, {
           onOpenFlow: (opts) => this.openFlowWorkspace(opts),
+          onOpenPdfAutoImport: () => this.openPdfAutoImport(),
           onCaptureCurrentBlock: () => this.handleCaptureActiveBlock(),
         });
         void this.dockController.render();
@@ -191,21 +232,67 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       hotkey: '⌥⇧A',
       callback: () => void this.handleCaptureActiveBlock(),
     });
+    this.addCommand({
+      langKey: 'importPdfAuto',
+      hotkey: '⌥⇧P',
+      callback: () => this.openPdfAutoImport(),
+    });
 
-    // 6. Native SiYuan block menu & document title menu integration
+    // 6. Native SiYuan block menu, document title menu & zero-click Auto-Track listeners
     this.eventBus.on('click-blockicon', this.onBlockIconClick);
     this.eventBus.on('click-editortitleicon', this.onEditorTitleIconClick);
+    this.eventBus.on('switch-protyle', this.onProtyleActivity);
+    this.eventBus.on('loaded-protyle-static', this.onProtyleActivity);
+    document.addEventListener('pointerup', this.onDocumentPointerOrKey, true);
+    document.addEventListener('keyup', this.onDocumentPointerOrKey, true);
+
+    // 7. Automatic background sweep (auto-enroll watched notebooks + daily auto-postpone)
+    window.setTimeout(() => void this.runBackgroundSweep(true), 3000);
+    this.autoSweepTimer = window.setInterval(() => void this.runBackgroundSweep(false), 120_000);
   }
 
   onunload(): void {
     this.eventBus.off('click-blockicon', this.onBlockIconClick);
     this.eventBus.off('click-editortitleicon', this.onEditorTitleIconClick);
+    this.eventBus.off('switch-protyle', this.onProtyleActivity);
+    this.eventBus.off('loaded-protyle-static', this.onProtyleActivity);
+    document.removeEventListener('pointerup', this.onDocumentPointerOrKey, true);
+    document.removeEventListener('keyup', this.onDocumentPointerOrKey, true);
+    if (this.autoTrackTimer !== null) window.clearTimeout(this.autoTrackTimer);
+    if (this.autoSweepTimer !== null) window.clearInterval(this.autoSweepTimer);
     this.dockController?.destroy();
     for (const c of this.flowControllers) c.destroy();
     this.flowControllers.clear();
   }
 
-  private openFlowWorkspace(opts?: { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' }): void {
+  private async runBackgroundSweep(notify: boolean): Promise<void> {
+    try {
+      const res = await this.repo.runAutomationSweep();
+      if (res.autoEnrolledIds.length > 0 || res.autoPostponedCount > 0) {
+        await this.refreshAllViews();
+        if (notify) {
+          const parts: string[] = [];
+          if (res.autoEnrolledIds.length > 0) parts.push(`自动入队 ${res.autoEnrolledIds.length} 篇新笔记`);
+          if (res.autoPostponedCount > 0) parts.push(`自动温柔顺延 ${res.autoPostponedCount} 条低优先级积压（可撤销）`);
+          showMessage(`MemoFlow：${parts.join('，')}`);
+        }
+      }
+    } catch {
+      // Non-fatal background sweep
+    }
+  }
+
+  private openPdfAutoImport(): void {
+    void openPdfAutoImportModal({
+      repo: this.repo,
+      onImported: ({ diveId }) => {
+        void this.refreshAllViews();
+        this.openFlowWorkspace({ diveId, view: 'flow' });
+      },
+    });
+  }
+
+  private openFlowWorkspace(opts?: { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' | 'automation' }): void {
     if (this.isMobile) {
       // SiYuan mobile does not support custom tabs; render full-screen responsive Dialog!
       const dialog = new Dialog({

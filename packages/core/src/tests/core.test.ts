@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   buildGentlePostponePlan,
   buildHeatmapSummary,
+  buildPdfChapterPlan,
   buildQueueMixCycle,
+  cleanExtractedPdfText,
   composeUnifiedFlowQueue,
   computeStudyDayKey,
   createInitialFsrsSnapshot,
@@ -14,6 +16,7 @@ import {
   getReadingIntervalGrowthFactor,
   rateFsrsSnapshot,
   renderFormulaClozeLatex,
+  renderPdfSectionDocumentMarkdown,
   renderTextClozeMarkdown,
   replayFsrsTimeline,
   resolveInheritedPriority,
@@ -190,4 +193,57 @@ test('Luogu 04:00 study-day cutoff and daily advance cap heatmap summary', () =>
   assert.equal(hm.todayScore, 11); // 4 + 4 + 3 (3rd advance_reading capped!)
   assert.equal(hm.todayCompleted, true);
   assert.equal(hm.currentStreak, 2);
+});
+
+test('PDF auto-chapter planner builds outline ranges, page-chunk fallback, priority gradient, staggered dates, and summaries', () => {
+  const now = Date.UTC(2026, 10, 10, 9, 0, 0);
+  const plan = buildPdfChapterPlan({
+    bookTitle: '线性代数导论',
+    totalPages: 420,
+    outline: [
+      { title: '第 1 章 向量简介', pageNumber: 1, level: 0 },
+      { title: '1.1 向量与线性组合', pageNumber: 1, level: 1 },
+      { title: '第 2 章 解线性方程组', pageNumber: 35, level: 0 },
+      { title: '第 6 章 特征值与特征向量', pageNumber: 280, level: 0 },
+    ],
+    startPriority: 2,
+    endPriority: 7,
+    staggerDaysPerSection: 2,
+    immediateDueCount: 2,
+    nowMs: now,
+    pageSummaries: { 1: 'The heart of linear alge-\nbra is in two operations: addition and scalar multiplication.' },
+  });
+  assert.equal(plan.strategy, 'outline');
+  assert.equal(plan.sections.length, 4);
+  assert.equal(plan.sections[0]!.priority, 2);
+  assert.equal(plan.sections[3]!.priority, 7);
+  assert.equal(plan.sections[0]!.staggerOffsetDays, 0);
+  assert.equal(plan.sections[1]!.staggerOffsetDays, 0);
+  assert.equal(plan.sections[2]!.staggerOffsetDays, 2);
+  assert.equal(plan.sections[3]!.pageEnd, 420);
+  assert.match(plan.sections[0]!.leadSummary, /linear algebra/);
+
+  const md = renderPdfSectionDocumentMarkdown({
+    bookTitle: plan.bookTitle,
+    pdfAssetPath: 'assets/strang.pdf',
+    section: plan.sections[0]!,
+  });
+  assert.match(md, /assets\/strang\.pdf/);
+  assert.match(md, /本节首页自动摘要/);
+
+  // Fallback page-chunks for flat/scanned PDF without outline
+  const flatPlan = buildPdfChapterPlan({
+    bookTitle: '扫描版线性代数',
+    totalPages: 25,
+    outline: [],
+    pagesPerChunk: 10,
+    nowMs: now,
+  });
+  assert.equal(flatPlan.strategy, 'page-chunks');
+  assert.equal(flatPlan.sections.length, 3);
+  assert.equal(flatPlan.sections[0]!.pageStart, 1);
+  assert.equal(flatPlan.sections[0]!.pageEnd, 10);
+  assert.equal(flatPlan.sections[2]!.pageStart, 21);
+  assert.equal(flatPlan.sections[2]!.pageEnd, 25);
+  assert.equal(cleanExtractedPdfText('foo-\nbar   baz'), 'foobar baz');
 });

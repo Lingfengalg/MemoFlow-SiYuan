@@ -6,3 +6,4 @@ export * from './dispersion.js';
 export * from './queue.js';
 export * from './cloze.js';
 export * from './heatmap.js';
+export * from './pdf-plan.js';

@@ -12,6 +12,7 @@ import {
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ClozeModal.js';
+import { openPdfAutoImportModal } from './PdfAutoImportModal.js';
 import {
   buildImageOcclusionElement,
   escapeHtml,
@@ -24,7 +25,7 @@ export interface FlowWorkspaceCallbacks {
   onStateChanged: () => void;
 }
 
-type WorkspaceView = 'flow' | 'drafts' | 'dives';
+type WorkspaceView = 'flow' | 'drafts' | 'dives' | 'automation';
 
 export class FlowWorkspaceController {
   private mode: ReviewSessionMode = 'recommended';
@@ -130,8 +131,10 @@ export class FlowWorkspaceController {
             )
             .join('')}
         </select>
+        <button class="mf-btn mf-btn--primary" id="mf-btn-pdf-auto" type="button">大 PDF 自动拆章</button>
         <button class="mf-btn ${this.view === 'dives' ? 'mf-btn--primary' : ''}" id="mf-btn-dives" type="button">Dive 专题 (${dives.length})</button>
         <button class="mf-btn ${this.view === 'drafts' ? 'mf-btn--primary' : ''}" id="mf-btn-drafts" type="button">AI 待审草稿 (${pendingDrafts.length})</button>
+        <button class="mf-btn ${this.view === 'automation' ? 'mf-btn--primary' : ''}" id="mf-btn-auto" type="button">自动化</button>
         <button class="mf-btn" id="mf-btn-postpone" type="button">防崩盘顺延</button>
       </div>
     `;
@@ -154,6 +157,18 @@ export class FlowWorkspaceController {
       void this.render();
     });
 
+    header.querySelector('#mf-btn-pdf-auto')!.addEventListener('click', () => {
+      void openPdfAutoImportModal({
+        repo: this.repo,
+        onImported: ({ diveId }) => {
+          if (diveId) this.activeDiveId = diveId;
+          this.view = 'flow';
+          this.callbacks.onStateChanged();
+          void this.render();
+        },
+      });
+    });
+
     header.querySelector('#mf-btn-dives')!.addEventListener('click', () => {
       this.view = this.view === 'dives' ? 'flow' : 'dives';
       void this.render();
@@ -162,6 +177,11 @@ export class FlowWorkspaceController {
     header.querySelector('#mf-btn-drafts')!.addEventListener('click', async () => {
       await this.repo.refreshDrafts();
       this.view = this.view === 'drafts' ? 'flow' : 'drafts';
+      void this.render();
+    });
+
+    header.querySelector('#mf-btn-auto')!.addEventListener('click', () => {
+      this.view = this.view === 'automation' ? 'flow' : 'automation';
       void this.render();
     });
 
@@ -181,6 +201,10 @@ export class FlowWorkspaceController {
     }
     if (this.view === 'dives') {
       await this.renderDivesView(inner);
+      return;
+    }
+    if (this.view === 'automation') {
+      await this.renderAutomationView(inner);
       return;
     }
 
@@ -550,6 +574,90 @@ export class FlowWorkspaceController {
       });
       container.appendChild(item);
     }
+  }
+
+  private async renderAutomationView(container: HTMLElement): Promise<void> {
+    const auto = this.repo.state.automation;
+    const notebooks = await this.repo.api.listNotebooks().catch(() => []);
+
+    const heading = document.createElement('h2');
+    heading.className = 'mf-card-title';
+    heading.textContent = '全自动化渐进学习设置';
+    container.appendChild(heading);
+
+    const card = document.createElement('div');
+    card.className = 'mf-draft-card';
+    card.style.display = 'flex';
+    card.style.flexDirection = 'column';
+    card.style.gap = '14px';
+    card.innerHTML = `
+      <label style="display:flex;justify-content:space-between;align-items:center;gap:12px;cursor:pointer;">
+        <div>
+          <strong>AI 伴读零点击自动跟随（Auto-Track）</strong>
+          <div style="font-size:12px;color:var(--b3-theme-on-surface);">在思源里点击段落、划选文字或贴入 PDF 截图后，自动防抖同步给 Antigravity，不用再按快捷键。</div>
+        </div>
+        <input id="mf-auto-track" type="checkbox" ${auto.autoTrackAnchor ? 'checked' : ''} />
+      </label>
+
+      <div style="border-top:1px solid var(--b3-border-color);padding-top:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input id="mf-auto-postpone" type="checkbox" ${auto.autoPostponeEnabled ? 'checked' : ''} />
+          <div>
+            <strong>断签积压每日自动防崩盘顺延（保护 P0~P2，可随时撤销）</strong>
+            <div style="font-size:12px;color:var(--b3-theme-on-surface);">低优先级逾期项达到阈值时，每天自动顺延一次，不改写 FSRS 基础记忆模型。</div>
+          </div>
+        </label>
+        <label style="font-size:12px;display:flex;align-items:center;gap:6px;">
+          触发阈值
+          <input id="mf-auto-threshold" type="number" min="5" max="200" value="${auto.autoPostponeThreshold}" class="mf-input" style="width:72px;" />
+          条
+        </label>
+      </div>
+
+      <div style="border-top:1px solid var(--b3-border-color);padding-top:12px;">
+        <strong>自动监控入队的笔记本（新笔记自动进渐进流）</strong>
+        <div style="font-size:12px;color:var(--b3-theme-on-surface);margin:4px 0 8px;">勾选后，你在这些笔记本里新建的任何文档都会自动按继承优先级加入渐进队列（已 Dismiss 的不会重复入队）。</div>
+        <div id="mf-auto-nbs" style="display:flex;flex-wrap:wrap;gap:10px;">
+          ${notebooks
+            .map(
+              (n) => `
+              <label style="display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border:1px solid var(--b3-border-color);border-radius:7px;font-size:13px;cursor:pointer;">
+                <input type="checkbox" data-watch-nb="${escapeHtml(n.id)}" ${auto.watchedNotebookIds.includes(n.id) ? 'checked' : ''} />
+                ${escapeHtml(n.name)}
+              </label>
+            `,
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--b3-border-color);padding-top:12px;">
+        <button id="mf-auto-save" class="mf-btn mf-btn--primary" type="button">保存自动化配置</button>
+        <button id="mf-auto-sweep" class="mf-btn" type="button">立即执行一次自动巡检</button>
+      </div>
+    `;
+    container.appendChild(card);
+
+    card.querySelector('#mf-auto-save')!.addEventListener('click', async () => {
+      const watchedNbs = [...card.querySelectorAll<HTMLInputElement>('input[data-watch-nb]:checked')].map(
+        (el) => el.dataset.watchNb!,
+      );
+      await this.repo.updateAutomation({
+        autoTrackAnchor: (card.querySelector('#mf-auto-track') as HTMLInputElement).checked,
+        autoPostponeEnabled: (card.querySelector('#mf-auto-postpone') as HTMLInputElement).checked,
+        autoPostponeThreshold: Math.max(5, Number((card.querySelector('#mf-auto-threshold') as HTMLInputElement).value) || 25),
+        watchedNotebookIds: watchedNbs,
+      });
+      showMessage('自动化配置已保存');
+      this.callbacks.onStateChanged();
+    });
+
+    card.querySelector('#mf-auto-sweep')!.addEventListener('click', async () => {
+      const res = await this.repo.runAutomationSweep();
+      showMessage(`自动巡检完成：新入队 ${res.autoEnrolledIds.length} 条，自动顺延 ${res.autoPostponedCount} 条`);
+      this.callbacks.onStateChanged();
+      await this.render();
+    });
   }
 
   private openQuickExtractDialog(sourceBlockId: string, initialText: string, priority: PushQueuePriority): void {

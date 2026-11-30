@@ -4,6 +4,7 @@
   "enrollReading": "Add to Incremental Reading Queue (Topic)",
   "extractSelection": "Extract Selection as Incremental Child",
   "sendToAi": "Send Context to AI Companion (Antigravity)",
+  "importPdfAuto": "Auto-Split Large PDF into Chapters",
   "formulaCloze": "Create Formula Cloze Card",
   "imageCloze": "Create Image Occlusion Card",
   "dockTitle": "MemoFlow",

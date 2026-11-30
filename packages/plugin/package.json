@@ -1,6 +1,6 @@
 {
   "name": "@memoflow-siyuan/plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,8 @@
   },
   "dependencies": {
     "@memoflow-siyuan/core": "*",
-    "katex": "^0.16.21"
+    "katex": "^0.16.21",
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
     "@types/katex": "^0.16.7",

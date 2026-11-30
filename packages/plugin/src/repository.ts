@@ -5,13 +5,16 @@ import {
   computeStudyDayKey,
   createInitialFsrsSnapshot,
   DEFAULT_ACTIVITY_SCORES,
+  DEFAULT_AUTOMATION_CONFIG,
   DEFAULT_UNIFIED_FLOW_RULES,
   normalizePriority,
   rateFsrsSnapshot,
+  renderPdfSectionDocumentMarkdown,
   resolveInheritedPriority,
   scheduleReadingAdvance,
   type ActivityEvent,
   type ActivityEventType,
+  type AutomationConfig,
   type ClozeKind,
   type ComposedUnifiedQueue,
   type DiveCollection,
@@ -23,6 +26,8 @@ import {
   type ImageClozeSpec,
   type IrNodeRecord,
   type NodeKind,
+  type PdfChapterPlan,
+  type PlannedPdfSection,
   type PostponeChange,
   type PushQueuePriority,
   type ReadingAnchorPayload,
@@ -44,6 +49,7 @@ export const DRAFTS_FILE = `${PETAL_BASE}/drafts.json`;
 export interface PersistedMemoFlowState {
   version: 1;
   rules: UnifiedFlowRules;
+  automation: AutomationConfig;
   nodes: Record<string, IrNodeRecord>;
   dives: Record<string, DiveCollection>;
   inactiveRootIds: string[];
@@ -58,6 +64,11 @@ export function createEmptyState(): PersistedMemoFlowState {
   return {
     version: 1,
     rules: { ...DEFAULT_UNIFIED_FLOW_RULES },
+    automation: {
+      ...DEFAULT_AUTOMATION_CONFIG,
+      watchedNotebookIds: [],
+      watchedRootDocIds: [],
+    },
     nodes: {},
     dives: {},
     inactiveRootIds: [],
@@ -106,6 +117,16 @@ export class MemoFlowRepository {
           ...createEmptyState(),
           ...parsed,
           rules: { ...DEFAULT_UNIFIED_FLOW_RULES, ...(parsed.rules ?? {}) },
+          automation: {
+            ...DEFAULT_AUTOMATION_CONFIG,
+            ...(parsed.automation ?? {}),
+            watchedNotebookIds: Array.isArray(parsed.automation?.watchedNotebookIds)
+              ? parsed.automation.watchedNotebookIds
+              : [],
+            watchedRootDocIds: Array.isArray(parsed.automation?.watchedRootDocIds)
+              ? parsed.automation.watchedRootDocIds
+              : [],
+          },
           nodes: parsed.nodes ?? {},
           dives: parsed.dives ?? {},
           inactiveRootIds: Array.isArray(parsed.inactiveRootIds) ? parsed.inactiveRootIds : [],
@@ -705,6 +726,254 @@ export class MemoFlowRepository {
     this.state.rules = { ...this.state.rules, ...patch };
     await this.saveState();
     return this.state.rules;
+  }
+
+  public async updateAutomation(patch: Partial<AutomationConfig>): Promise<AutomationConfig> {
+    await this.load();
+    this.state.automation = {
+      ...this.state.automation,
+      ...patch,
+      watchedNotebookIds:
+        patch.watchedNotebookIds !== undefined
+          ? [...new Set(patch.watchedNotebookIds.filter(Boolean))]
+          : this.state.automation.watchedNotebookIds,
+      watchedRootDocIds:
+        patch.watchedRootDocIds !== undefined
+          ? [...new Set(patch.watchedRootDocIds.filter(Boolean))]
+          : this.state.automation.watchedRootDocIds,
+    };
+    await this.saveState();
+    return this.state.automation;
+  }
+
+  /**
+   * One-click textbook auto-import:
+   * Creates root book doc + SiYuan sub-documents per chapter/section with opening-page summaries
+   * & PDF jump links, enrolls all sections with gradient priorities & staggered due dates,
+   * automatically creates a Dive focus collection, and optionally watches the book for auto-enroll.
+   */
+  public async autoImportPdfBook(input: {
+    notebookId: string;
+    pdfAssetPath: string;
+    plan: PdfChapterPlan;
+    selectedSectionIndices?: number[];
+    createDive?: boolean;
+    watchBook?: boolean;
+    nowMs?: number;
+    onProgress?: (done: number, total: number, title: string) => void;
+  }): Promise<{
+    rootDocId: string;
+    createdSectionDocIds: string[];
+    diveId: string | null;
+  }> {
+    await this.load();
+    const nowMs = input.nowMs ?? Date.now();
+    const chosenIndices = input.selectedSectionIndices
+      ? new Set(input.selectedSectionIndices)
+      : null;
+    const sections: PlannedPdfSection[] = input.plan.sections.filter((s) =>
+      chosenIndices ? chosenIndices.has(s.index) : true,
+    );
+    if (sections.length === 0) {
+      throw new Error('请至少保留一个章节用于导入');
+    }
+
+    const safeBookPath = input.plan.bookTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || 'PDF教材';
+    const rootMd = [
+      `# ${input.plan.bookTitle}`,
+      '',
+      `> 原书 PDF：[打开完整 PDF（共 ${input.plan.totalPages} 页）](${input.pdfAssetPath})`,
+      `> 拆分模式：${input.plan.strategy === 'outline' ? '自动解析 PDF 目录' : '自动分页切片'} · 共 ${sections.length} 个渐进学习小节`,
+      '',
+      '## 章节学习排程总览',
+      '',
+      ...sections.map(
+        (s, idx) =>
+          `${idx + 1}. **${s.title}**（p.${s.pageStart}–${s.pageEnd} · P${s.priority} · ${s.staggerOffsetDays === 0 ? '今日开始' : `+${s.staggerOffsetDays}天后推送`}）`,
+      ),
+    ].join('\n');
+
+    const rootDocId = await this.api.createDocWithMd(input.notebookId, `/${safeBookPath}`, rootMd);
+    const createdSectionDocIds: string[] = [];
+
+    for (let i = 0; i < sections.length; i++) {
+      const s = sections[i]!;
+      input.onProgress?.(i + 1, sections.length, s.title);
+      const safeSecName = `${String(i + 1).padStart(2, '0')}_${s.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 56)}`;
+      const secMd = renderPdfSectionDocumentMarkdown({
+        bookTitle: input.plan.bookTitle,
+        pdfAssetPath: input.pdfAssetPath,
+        section: s,
+      });
+      const secDocId = await this.api.createDocWithMd(
+        input.notebookId,
+        `/${safeBookPath}/${safeSecName}`,
+        secMd,
+      );
+      createdSectionDocIds.push(secDocId);
+
+      const pathNodeIds = [input.notebookId, rootDocId, secDocId];
+      const node: IrNodeRecord = {
+        blockId: secDocId,
+        rootDocId: secDocId,
+        notebookId: input.notebookId,
+        parentBlockId: rootDocId,
+        pathNodeIds,
+        title: `${input.plan.bookTitle} · ${s.title}`,
+        kind: 'topic',
+        lifecycle: 'active',
+        explicitPriority: s.priority,
+        effectivePriority: s.priority,
+        createdAt: nowMs,
+        dueAt: s.dueAt,
+        postponeUntil: null,
+        intervalMs: this.state.rules.readingInitialIntervalMs,
+        reps: 0,
+        lapses: 0,
+        lastHandledAt: null,
+        readingScrollRatio: 0,
+        frontMd: s.leadSummary || undefined,
+        sourceAnchor: {
+          notebookId: input.notebookId,
+          docId: secDocId,
+          blockId: secDocId,
+          pdfAsset: input.pdfAssetPath,
+          pdfPage: s.pageStart,
+        },
+      };
+
+      this.state.nodes[secDocId] = node;
+      await this.syncBlockAttrs(node);
+    }
+
+    let diveId: string | null = null;
+    if (input.createDive !== false) {
+      const dive = await this.createDive(
+        input.plan.bookTitle,
+        [rootDocId, ...createdSectionDocIds],
+        `自动拆分自 ${input.pdfAssetPath}（共 ${sections.length} 节）`,
+        nowMs,
+      );
+      diveId = dive.id;
+    }
+
+    if (input.watchBook !== false) {
+      if (!this.state.automation.watchedRootDocIds.includes(rootDocId)) {
+        this.state.automation.watchedRootDocIds.push(rootDocId);
+      }
+    }
+
+    await this.saveState();
+    return { rootDocId, createdSectionDocIds, diveId };
+  }
+
+  /**
+   * Automated background sweep:
+   * 1) Auto-enrolls new SiYuan documents & quote/image blocks created inside watched notebooks / watched books.
+   * 2) Automatically triggers Gentle Postpone once per 04:00 study day when low-priority overdue backlog
+   *    exceeds automation.autoPostponeThreshold (protecting P0..P2 and short-term steps; undoable in 1 click).
+   */
+  public async runAutomationSweep(nowMs = Date.now()): Promise<{
+    autoEnrolledIds: string[];
+    autoPostponedCount: number;
+  }> {
+    await this.load();
+    const auto = this.state.automation;
+    const autoEnrolledIds: string[] = [];
+
+    // 1. Auto-enroll new docs inside watched notebooks
+    for (const nbId of auto.watchedNotebookIds) {
+      const safeNb = nbId.replace(/'/g, "''");
+      const rows = await this.api
+        .querySql(
+          `SELECT id, parent_id, root_id, box, path, hpath, type, content, markdown FROM blocks WHERE box = '${safeNb}' AND type = 'd' ORDER BY created DESC LIMIT 120`,
+        )
+        .catch(() => []);
+      for (const blk of rows) {
+        if (this.state.nodes[blk.id]) continue; // Already tracked or dismissed
+        const pathNodeIds = buildPathIds(blk.box, blk.path, blk.root_id, blk.id);
+        const effPrio = this.resolvePriorityForPath(null, pathNodeIds);
+        const finalPrio = effPrio === this.state.rules.defaultPriority ? auto.autoEnrollDefaultPriority : effPrio;
+        const node: IrNodeRecord = {
+          blockId: blk.id,
+          rootDocId: blk.root_id,
+          notebookId: blk.box,
+          parentBlockId: blk.parent_id || null,
+          pathNodeIds,
+          title: blk.content?.trim() || blk.hpath.split('/').pop() || blk.id,
+          kind: 'topic',
+          lifecycle: 'active',
+          explicitPriority: null,
+          effectivePriority: finalPrio,
+          createdAt: nowMs,
+          dueAt: nowMs,
+          postponeUntil: null,
+          intervalMs: this.state.rules.readingInitialIntervalMs,
+          reps: 0,
+          lapses: 0,
+          lastHandledAt: null,
+          sourceAnchor: { notebookId: blk.box, docId: blk.root_id, blockId: blk.id },
+        };
+        this.state.nodes[blk.id] = node;
+        await this.syncBlockAttrs(node);
+        autoEnrolledIds.push(blk.id);
+      }
+    }
+
+    // 2. Auto-enroll new child documents created under watched book root docs
+    for (const rootId of auto.watchedRootDocIds) {
+      const safeRoot = rootId.replace(/'/g, "''");
+      const rows = await this.api
+        .querySql(
+          `SELECT id, parent_id, root_id, box, path, hpath, type, content, markdown FROM blocks WHERE path LIKE '%/${safeRoot}/%' AND type = 'd' ORDER BY created DESC LIMIT 120`,
+        )
+        .catch(() => []);
+      for (const blk of rows) {
+        if (this.state.nodes[blk.id]) continue;
+        const pathNodeIds = buildPathIds(blk.box, blk.path, blk.root_id, blk.id);
+        const node: IrNodeRecord = {
+          blockId: blk.id,
+          rootDocId: blk.root_id,
+          notebookId: blk.box,
+          parentBlockId: rootId,
+          pathNodeIds,
+          title: blk.content?.trim() || blk.hpath.split('/').pop() || blk.id,
+          kind: 'excerpt',
+          lifecycle: 'active',
+          explicitPriority: null,
+          effectivePriority: this.resolvePriorityForPath(auto.autoEnrollDefaultPriority, pathNodeIds),
+          createdAt: nowMs,
+          dueAt: nowMs,
+          postponeUntil: null,
+          intervalMs: this.state.rules.readingInitialIntervalMs,
+          reps: 0,
+          lapses: 0,
+          lastHandledAt: null,
+          sourceAnchor: { notebookId: blk.box, docId: blk.root_id, blockId: blk.id },
+        };
+        this.state.nodes[blk.id] = node;
+        await this.syncBlockAttrs(node);
+        autoEnrolledIds.push(blk.id);
+      }
+    }
+
+    // 3. Daily automatic Gentle Postpone if low-priority overdue backlog >= threshold
+    let autoPostponedCount = 0;
+    const todayKey = computeStudyDayKey(nowMs, this.state.rules.studyTz, this.state.rules.cutoffHour);
+    if (auto.autoPostponeEnabled && auto.lastAutoPostponeDayKey !== todayKey) {
+      const plan = this.previewGentlePostpone(nowMs);
+      if (plan.changes.length >= Math.max(1, auto.autoPostponeThreshold)) {
+        const applied = await this.applyGentlePostpone(nowMs);
+        autoPostponedCount = applied.appliedCount;
+        this.state.automation.lastAutoPostponeDayKey = todayKey;
+      }
+    }
+
+    if (autoEnrolledIds.length > 0 || autoPostponedCount > 0) {
+      await this.saveState();
+    }
+
+    return { autoEnrolledIds, autoPostponedCount };
   }
 
   public async getLiveBlockContent(blockId: string): Promise<{ markdown: string; images: string[]; hpath: string }> {

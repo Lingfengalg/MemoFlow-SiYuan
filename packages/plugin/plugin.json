@@ -2,7 +2,7 @@
   "name": "memoflow-siyuan",
   "author": "Lingfengalg",
   "url": "https://github.com/Lingfengalg/MemoFlow-SiYuan",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minAppVersion": "3.1.0",
   "kernels": [
     "windows",

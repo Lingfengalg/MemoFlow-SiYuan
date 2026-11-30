@@ -3,7 +3,8 @@ import type { MemoFlowRepository } from '../repository.js';
 import { escapeHtml } from './render-helpers.js';
 
 export interface DockPanelCallbacks {
-  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' }) => void;
+  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' | 'automation' }) => void;
+  onOpenPdfAutoImport: () => void;
   onCaptureCurrentBlock: () => Promise<void>;
 }
 
@@ -55,7 +56,7 @@ export class DockPanelController {
               <span>AI 草稿</span>
             </div>
           </div>
-          <div style="display:flex;gap:6px;">
+          <div style="display:flex;gap:6px;margin-bottom:6px;">
             <button id="mf-dock-open" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;" type="button">进入渐进工作台</button>
             ${
               flow.stats.draftsCount > 0
@@ -63,6 +64,7 @@ export class DockPanelController {
                 : ''
             }
           </div>
+          <button id="mf-dock-pdf-auto" class="mf-btn" style="width:100%;justify-content:center;" type="button">大 PDF 一键自动拆章入队</button>
         </div>
 
         <div class="mf-dock-section">
@@ -96,24 +98,36 @@ export class DockPanelController {
         <div>
           <div class="mf-dock-title">
             <span>Antigravity 免截图伴读</span>
+            <label style="font-size:11px;font-weight:500;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+              <input id="mf-dock-autotrack" type="checkbox" ${this.repo.state.automation.autoTrackAnchor ? 'checked' : ''} />
+              自动跟随
+            </label>
           </div>
           <div style="font-size:12px;color:var(--b3-theme-on-surface);margin-bottom:8px;">
             ${
               anchor
-                ? `当前锚点：<strong>${escapeHtml(anchor.title)}</strong>（${anchor.assetImages.length} 张插图/裁图）`
-                : '尚未捕获伴读锚点。点击下方按钮即可把当前段落/PDF截图同步给 AI。'
+                ? `已同步：<strong>${escapeHtml(anchor.title)}</strong>（${anchor.assetImages.length} 张插图/裁图）`
+                : '开启「自动跟随」后，在思源看书时无需点击，光标与截图自动实时同步给 AI。'
             }
           </div>
-          <button id="mf-dock-anchor" class="mf-btn" style="width:100%;justify-content:center;" type="button">
-            捕获当前块发给 Antigravity
-          </button>
+          <div style="display:flex;gap:6px;">
+            <button id="mf-dock-anchor" class="mf-btn" style="flex:1;justify-content:center;" type="button">立即同步当前块</button>
+            <button id="mf-dock-auto-cfg" class="mf-btn" type="button">自动化</button>
+          </div>
         </div>
       </div>
     `;
 
     this.container.querySelector('#mf-dock-open')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'flow' }));
+    this.container.querySelector('#mf-dock-pdf-auto')!.addEventListener('click', () => this.callbacks.onOpenPdfAutoImport());
     this.container.querySelector('#mf-dock-drafts')?.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'drafts' }));
     this.container.querySelector('#mf-dock-anchor')!.addEventListener('click', () => void this.callbacks.onCaptureCurrentBlock());
+    this.container.querySelector('#mf-dock-auto-cfg')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'automation' }));
+    this.container.querySelector('#mf-dock-autotrack')!.addEventListener('change', async (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      await this.repo.updateAutomation({ autoTrackAnchor: checked });
+      showMessage(checked ? '已开启 AI 伴读自动跟随（看书免点捕获）' : '已暂停 AI 伴读自动跟随');
+    });
 
     this.container.querySelector('#mf-focus-toggle')!.addEventListener('click', () => {
       if (this.focusRunning) {

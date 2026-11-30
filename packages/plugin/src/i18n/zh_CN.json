@@ -4,6 +4,7 @@
   "enrollReading": "加入渐进阅读队列 (Topic)",
   "extractSelection": "原地摘录为渐进子节点 (Extract)",
   "sendToAi": "发送当前内容给 AI 伴读 (Antigravity)",
+  "importPdfAuto": "大 PDF 一键自动拆章入队",
   "formulaCloze": "公式局部挖空制卡",
   "imageCloze": "图片/PDF 区域遮挡制卡",
   "dockTitle": "MemoFlow",
