@@ -31,6 +31,10 @@ export interface UnifiedFlowRules {
   studyTz: string;
   cutoffHour: number;
   dailyStreakTarget: number;
+  /** FSRS target retention rate (0.75 ~ 0.97, default 0.90) */
+  fsrsRequestRetention?: number;
+  /** Lapses threshold to flag an item as a Leech (default 4) */
+  leechLapseThreshold?: number;
 }
 
 export interface FsrsCardSnapshot {
@@ -108,6 +112,10 @@ export interface IrNodeRecord {
   /** Optional reading progress bookmark inside a long Topic */
   readingScrollRatio?: number;
   readingAnchorBlockId?: string | null;
+  /** Optional quick bookmark note for resuming reading */
+  readingNote?: string;
+  /** Exact quotes already extracted/clozed from this Topic so prose can highlight them (anti-duplicate IR) */
+  extractedQuotes?: string[];
   /** FSRS card snapshot (for item / exercise) */
   fsrs?: FsrsCardSnapshot | null;
   /** Card rendering details */
@@ -183,6 +191,16 @@ export interface ActivityEvent {
   createdAt: number;
 }
 
+export interface ReviewLogEntry {
+  id: string;
+  blockId: string;
+  studyDayKey: string;
+  reviewedAt: number;
+  rating: FsrsRatingValue;
+  stateBefore: number;
+  scheduledDaysAfter: number;
+}
+
 export const DEFAULT_ACTIVITY_SCORES: Readonly<Record<ActivityEventType, number>> = Object.freeze({
   review_item: 3,
   advance_reading: 4,
@@ -229,4 +247,6 @@ export const DEFAULT_UNIFIED_FLOW_RULES: Readonly<UnifiedFlowRules> = Object.fre
   studyTz: 'Asia/Shanghai',
   cutoffHour: 4,
   dailyStreakTarget: 20,
+  fsrsRequestRetention: 0.9,
+  leechLapseThreshold: 4,
 });

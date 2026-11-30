@@ -153,11 +153,12 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       type: FLOW_TAB_TYPE,
       init: (custom) => {
         const ctrl = new FlowWorkspaceController(custom.element as HTMLElement, this.repo, {
+          app: this.app,
           onOpenBlock: (id) => this.openBlockInSiYuan(id),
           onStateChanged: () => void this.refreshAllViews(),
         });
         this.flowControllers.add(ctrl);
-        const initData = (custom.data ?? {}) as { diveId?: string | null; view?: 'flow' | 'queue' | 'drafts' | 'dives' | 'automation' };
+        const initData = (custom.data ?? {}) as { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation' };
         void ctrl.mount(initData);
         custom.destroy = () => {
           ctrl.destroy();
@@ -292,7 +293,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     });
   }
 
-  private openFlowWorkspace(opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'drafts' | 'dives' | 'automation' }): void {
+  private openFlowWorkspace(opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation' }): void {
     if (this.isMobile) {
       // SiYuan mobile does not support custom tabs; render full-screen responsive Dialog!
       const dialog = new Dialog({
@@ -302,6 +303,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       });
       const el = dialog.element.querySelector('#mf-mobile-flow') as HTMLElement;
       const ctrl = new FlowWorkspaceController(el, this.repo, {
+        app: this.app,
         onOpenBlock: (id) => {
           dialog.destroy();
           this.openBlockInSiYuan(id);

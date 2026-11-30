@@ -7,18 +7,41 @@ import {
   type Card,
   type Grade,
 } from 'ts-fsrs';
-import type { FsrsCardSnapshot, FsrsRatingValue } from './types.js';
+import { getReadingIntervalGrowthFactor } from './priority.js';
+import {
+  DEFAULT_UNIFIED_FLOW_RULES,
+  type FsrsCardSnapshot,
+  type FsrsRatingValue,
+  type IrNodeRecord,
+  type UnifiedFlowRules,
+} from './types.js';
 
 export const LOCKED_FSRS_VERSION = 'ts-fsrs@6.0.1';
 
-const DEFAULT_PARAMS = generatorParameters({
-  request_retention: 0.9,
-  maximum_interval: 36500,
-  enable_fuzz: false,
-  enable_short_term: true,
-});
+const schedulerCache = new Map<number, ReturnType<typeof fsrs>>();
 
-const scheduler = fsrs(DEFAULT_PARAMS);
+export function normalizeFsrsRetention(retention?: number): number {
+  if (typeof retention !== 'number' || !Number.isFinite(retention)) return 0.9;
+  return Math.max(0.75, Math.min(0.97, Math.round(retention * 100) / 100));
+}
+
+function getScheduler(requestRetention?: number): ReturnType<typeof fsrs> {
+  const r = normalizeFsrsRetention(requestRetention);
+  const key = Math.round(r * 100);
+  let inst = schedulerCache.get(key);
+  if (!inst) {
+    inst = fsrs(
+      generatorParameters({
+        request_retention: r,
+        maximum_interval: 36500,
+        enable_fuzz: false,
+        enable_short_term: true,
+      }),
+    );
+    schedulerCache.set(key, inst);
+  }
+  return inst;
+}
 
 function cardToSnapshot(card: Card): FsrsCardSnapshot {
   return {
@@ -69,9 +92,10 @@ export function rateFsrsSnapshot(
   current: FsrsCardSnapshot | null | undefined,
   rating: FsrsRatingValue,
   nowMs: number,
+  requestRetention?: number,
 ): { card: FsrsCardSnapshot; dueAt: number; intervalMs: number } {
   const baseCard = current ? snapshotToCard(current) : createEmptyCard(new Date(nowMs));
-  const outcome = scheduler.next(baseCard, new Date(nowMs), ratingToGrade(rating));
+  const outcome = getScheduler(requestRetention).next(baseCard, new Date(nowMs), ratingToGrade(rating));
   const nextSnap = cardToSnapshot(outcome.card);
   const dueAt = outcome.card.due.getTime();
   const intervalMs = Math.max(60_000, dueAt - nowMs);
@@ -103,10 +127,15 @@ export function replayFsrsTimeline(
 export function computeRetrievability(
   snap: FsrsCardSnapshot | null | undefined,
   nowMs: number,
+  requestRetention?: number,
 ): number | null {
-  if (!snap || snap.state === State.New || snap.reps === 0) return null;
-  const r = scheduler.retrievability(snapshotToCard(snap), new Date(nowMs));
-  return typeof r === 'number' && Number.isFinite(r) ? r : null;
+  if (!snap || snap.state === State.New || snap.reps === 0 || !snap.last_review) return null;
+  try {
+    const r = getScheduler(requestRetention).retrievability(snapshotToCard(snap), new Date(nowMs));
+    return typeof r === 'number' && Number.isFinite(r) ? r : null;
+  } catch {
+    return null;
+  }
 }
 
 export function isShortTermLearningCard(snap: FsrsCardSnapshot | null | undefined): boolean {
@@ -114,14 +143,87 @@ export function isShortTermLearningCard(snap: FsrsCardSnapshot | null | undefine
   return snap.state === State.Learning || snap.state === State.Relearning;
 }
 
+export function isLeechNode(
+  node: Pick<IrNodeRecord, 'kind' | 'lapses' | 'reps' | 'fsrs'>,
+  threshold = DEFAULT_UNIFIED_FLOW_RULES.leechLapseThreshold ?? 4,
+): boolean {
+  if (node.kind !== 'item' && node.kind !== 'exercise') return false;
+  const lapses = Math.max(node.lapses ?? 0, node.fsrs?.lapses ?? 0);
+  if (lapses >= Math.max(2, threshold)) return true;
+  if ((node.reps ?? 0) >= 5 && (node.fsrs?.difficulty ?? 0) >= 8.5) return true;
+  return false;
+}
+
+export interface ElementMetricsReport {
+  fsrsStateLabel: string;
+  retrievability: number | null;
+  stabilityDays: number | null;
+  difficulty: number | null;
+  scheduledDays: number | null;
+  isLeech: boolean;
+  overdueMs: number;
+  overduePressure: number;
+  readingGrowthFactor: number;
+}
+
+export function formatFsrsStateLabel(state: number | undefined): string {
+  switch (state) {
+    case State.New:
+      return '新卡 (New)';
+    case State.Learning:
+      return '短期学习 (Learning)';
+    case State.Review:
+      return '长期复习 (Review)';
+    case State.Relearning:
+      return '遗忘重学 (Relearning)';
+    default:
+      return '渐进阅读';
+  }
+}
+
+export function inspectElementMetrics(
+  node: IrNodeRecord,
+  nowMs: number,
+  rules: Partial<UnifiedFlowRules> = DEFAULT_UNIFIED_FLOW_RULES,
+): ElementMetricsReport {
+  const merged = { ...DEFAULT_UNIFIED_FLOW_RULES, ...rules };
+  const effDue =
+    node.dueAt === null
+      ? null
+      : node.postponeUntil === null
+        ? node.dueAt
+        : Math.max(node.dueAt, node.postponeUntil);
+  const overdueMs = effDue === null ? 0 : Math.max(0, nowMs - effDue);
+  const baseInterval = Math.max(merged.readingInitialIntervalMs, node.intervalMs || 0);
+  const overduePressure = effDue === null ? 0 : overdueMs / Math.max(1, baseInterval);
+  const isCard = node.kind === 'item' || node.kind === 'exercise';
+  const r = isCard ? computeRetrievability(node.fsrs, nowMs, merged.fsrsRequestRetention) : null;
+
+  return {
+    fsrsStateLabel: isCard ? formatFsrsStateLabel(node.fsrs?.state) : node.kind === 'excerpt' ? '渐进摘录' : '渐进原文',
+    retrievability: r,
+    stabilityDays: isCard && node.fsrs ? Number(node.fsrs.stability.toFixed(2)) : null,
+    difficulty: isCard && node.fsrs ? Number(node.fsrs.difficulty.toFixed(2)) : null,
+    scheduledDays: isCard && node.fsrs ? node.fsrs.scheduled_days : null,
+    isLeech: isLeechNode(node, merged.leechLapseThreshold),
+    overdueMs,
+    overduePressure: Number(overduePressure.toFixed(3)),
+    readingGrowthFactor: getReadingIntervalGrowthFactor(
+      node.effectivePriority,
+      merged.readingIntervalGrowthFactorRange,
+    ),
+  };
+}
+
 export function previewFsrsIntervals(
   current: FsrsCardSnapshot | null | undefined,
   nowMs: number,
+  requestRetention?: number,
 ): Record<FsrsRatingValue, { dueAt: number; label: string }> {
   const ratings: FsrsRatingValue[] = [1, 2, 3, 4];
   const out = {} as Record<FsrsRatingValue, { dueAt: number; label: string }>;
   for (const r of ratings) {
-    const res = rateFsrsSnapshot(current, r, nowMs);
+    const res = rateFsrsSnapshot(current, r, nowMs, requestRetention);
     out[r] = { dueAt: res.dueAt, label: formatIntervalShort(res.dueAt - nowMs) };
   }
   return out;

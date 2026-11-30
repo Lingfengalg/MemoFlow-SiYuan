@@ -3,7 +3,7 @@ import {
   sortByPriorityAndOverduePressure,
   type DispersionCandidate,
 } from './dispersion.js';
-import { isShortTermLearningCard } from './fsrs.js';
+import { isLeechNode, isShortTermLearningCard } from './fsrs.js';
 import { buildQueueMixCycle, isAbsolutePriority } from './priority.js';
 import { isBranchInactive } from './reading.js';
 import {
@@ -32,6 +32,8 @@ export interface UnifiedQueueEntry {
   stream: PushQueueStream;
   isAbsolutePriority: boolean;
   isShortTermStep: boolean;
+  isLeech: boolean;
+  overduePressure: number;
   effectiveDueAt: number;
   node: IrNodeRecord;
 }
@@ -48,6 +50,7 @@ export interface ComposedUnifiedQueue {
     readingRemainingBudget: number;
     fsrsRemainingBudget: number;
     absolutePriorityDue: number;
+    leechCount: number;
     draftsCount: number;
     lockedExercisesCount: number;
   };
@@ -197,14 +200,20 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
     .filter((x) => !isAbsolutePriority(x.node.effectivePriority))
     .slice(0, fsrsBudgetLeft);
 
-  const toEntry = (w: Wrapped): UnifiedQueueEntry => ({
-    blockId: w.node.blockId,
-    stream: w.stream,
-    isAbsolutePriority: isAbsolutePriority(w.node.effectivePriority),
-    isShortTermStep: w.isShortTerm,
-    effectiveDueAt: w.effectiveDueAt,
-    node: w.node,
-  });
+  const toEntry = (w: Wrapped): UnifiedQueueEntry => {
+    const baseInterval = Math.max(rules.readingInitialIntervalMs, w.node.intervalMs || 0);
+    const pressure = Math.max(0, input.nowMs - w.effectiveDueAt) / Math.max(1, baseInterval);
+    return {
+      blockId: w.node.blockId,
+      stream: w.stream,
+      isAbsolutePriority: isAbsolutePriority(w.node.effectivePriority),
+      isShortTermStep: w.isShortTerm,
+      isLeech: isLeechNode(w.node, rules.leechLapseThreshold),
+      overduePressure: Number(pressure.toFixed(3)),
+      effectiveDueAt: w.effectiveDueAt,
+      node: w.node,
+    };
+  };
 
   const readingPool = [...absReading, ...regReading];
   const fsrsPool = [...shortTermSorted, ...absFsrs, ...regFsrs];
@@ -246,6 +255,14 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
     }
   }
 
+  const leechCount = input.nodes.filter(
+    (n) =>
+      n.lifecycle === 'active' &&
+      !isBranchInactive(n.pathNodeIds, inactiveRoots) &&
+      (!diveScope || matchesDiveScope(n, diveScope)) &&
+      isLeechNode(n, rules.leechLapseThreshold),
+  ).length;
+
   return {
     mode,
     isDiveScoped: Boolean(diveScope),
@@ -258,6 +275,7 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
       readingRemainingBudget: diveScope ? readingDueRaw.length : readingBudgetLeft,
       fsrsRemainingBudget: diveScope ? fsrsDueRaw.length : fsrsBudgetLeft,
       absolutePriorityDue: absReading.length + absFsrs.length,
+      leechCount,
       draftsCount,
       lockedExercisesCount,
     },

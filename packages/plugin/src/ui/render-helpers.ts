@@ -32,7 +32,7 @@ export function renderLatexToHtml(latex: string, displayMode = true): string {
  */
 export function renderMemoMarkdownHtml(
   rawMd: string,
-  options?: { clozeGroup?: number; revealCloze?: boolean },
+  options?: { clozeGroup?: number; revealCloze?: boolean; extractedQuotes?: string[] },
 ): string {
   let text = options?.clozeGroup
     ? renderTextClozeMarkdown(rawMd, options.clozeGroup, Boolean(options.revealCloze))
@@ -65,6 +65,23 @@ export function renderMemoMarkdownHtml(
 
   // Escape everything else safely
   let html = escapeHtml(text);
+
+  // Highlight previously extracted quotes (SuperMemo anti-duplicate extract cue)
+  if (options?.extractedQuotes && options.extractedQuotes.length > 0) {
+    const sortedQuotes = [...options.extractedQuotes]
+      .map((q) => q.trim())
+      .filter((q) => q.length >= 4)
+      .sort((a, b) => b.length - a.length);
+    for (const q of sortedQuotes) {
+      const escapedQ = escapeHtml(q);
+      if (escapedQ.length < 4 || escapedQ.includes('@@MF_HTML_')) continue;
+      const idx = html.indexOf(escapedQ);
+      if (idx !== -1) {
+        const mark = stash(`<mark class="mf-extracted-mark" title="已摘录/制卡片段（防重复）">${escapedQ}</mark>`);
+        html = html.slice(0, idx) + mark + html.slice(idx + escapedQ.length);
+      }
+    }
+  }
 
   // Basic inline markdown: bold, inline code, SiYuan block ref ((id "label"))
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');

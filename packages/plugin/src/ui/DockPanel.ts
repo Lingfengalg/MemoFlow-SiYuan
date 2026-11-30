@@ -3,7 +3,7 @@ import type { MemoFlowRepository } from '../repository.js';
 import { escapeHtml } from './render-helpers.js';
 
 export interface DockPanelCallbacks {
-  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'drafts' | 'dives' | 'automation' }) => void;
+  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation' }) => void;
   onOpenPdfAutoImport: () => void;
   onCaptureCurrentBlock: () => Promise<void>;
 }
@@ -30,17 +30,20 @@ export class DockPanelController {
     await this.repo.load();
     const flow = this.repo.getUnifiedFlow({ mode: 'recommended' });
     const hm = this.repo.getHeatmap(98);
+    const analytics = this.repo.getRetentionAnalytics(30);
+    const drillCount = this.repo.getFinalDrillNodes().length;
     const anchor = this.repo.activeAnchor;
 
     const mm = String(Math.floor(this.focusRemainingSec / 60)).padStart(2, '0');
     const ss = String(this.focusRemainingSec % 60).padStart(2, '0');
+    const retStr = analytics.trueRetention !== null ? `${Math.round(analytics.trueRetention * 100)}%` : '--';
 
     this.container.innerHTML = `
       <div class="mf-dock">
         <div class="mf-dock-section">
           <div class="mf-dock-title">
             <span>今日渐进流</span>
-            <span class="mf-tabular">P0: ${flow.stats.absolutePriorityDue}</span>
+            <span class="mf-tabular">P0: ${flow.stats.absolutePriorityDue} · 留存 ${retStr}</span>
           </div>
           <div class="mf-metrics-row mf-tabular">
             <div class="mf-metric">
@@ -56,9 +59,18 @@ export class DockPanelController {
               <span>AI 草稿</span>
             </div>
           </div>
+          ${
+            analytics.leechCount > 0 || drillCount > 0
+              ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+                  ${analytics.leechCount > 0 ? `<span class="mf-badge mf-badge--abs">顽固卡 ${analytics.leechCount}</span>` : ''}
+                  ${drillCount > 0 ? `<span class="mf-badge">错题回炉 ${drillCount}</span>` : ''}
+                </div>`
+              : ''
+          }
           <div style="display:flex;gap:6px;margin-bottom:6px;">
-            <button id="mf-dock-open" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;" type="button">进入渐进工作台</button>
-            <button id="mf-dock-queue" class="mf-btn" type="button">排程顺序</button>
+            <button id="mf-dock-open" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;" type="button">进入工作台</button>
+            <button id="mf-dock-queue" class="mf-btn" type="button">排程</button>
+            <button id="mf-dock-tree" class="mf-btn" type="button">知识树</button>
           </div>
           ${
             flow.queue.length > 0
@@ -130,6 +142,7 @@ export class DockPanelController {
 
     this.container.querySelector('#mf-dock-open')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'flow' }));
     this.container.querySelector('#mf-dock-queue')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'queue' }));
+    this.container.querySelector('#mf-dock-tree')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'tree' }));
     this.container.querySelector('#mf-dock-pdf-auto')!.addEventListener('click', () => this.callbacks.onOpenPdfAutoImport());
     this.container.querySelector('#mf-dock-anchor')!.addEventListener('click', () => void this.callbacks.onCaptureCurrentBlock());
     this.container.querySelector('#mf-dock-auto-cfg')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'automation' }));

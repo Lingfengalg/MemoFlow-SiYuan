@@ -1,17 +1,24 @@
 import {
   buildGentlePostponePlan,
   buildHeatmapSummary,
+  buildKnowledgeTree,
+  buildSpreadPlan,
+  buildWorkloadForecast,
   composeUnifiedFlowQueue,
+  computeRetentionAnalytics,
   computeStudyDayKey,
   createInitialFsrsSnapshot,
   DEFAULT_ACTIVITY_SCORES,
   DEFAULT_AUTOMATION_CONFIG,
   DEFAULT_UNIFIED_FLOW_RULES,
+  inspectElementMetrics,
+  isLeechNode,
   normalizePriority,
   rateFsrsSnapshot,
   renderPdfSectionDocumentMarkdown,
   resolveInheritedPriority,
   scheduleReadingAdvance,
+  scheduleReadingSnooze,
   type ActivityEvent,
   type ActivityEventType,
   type AutomationConfig,
@@ -19,26 +26,33 @@ import {
   type ComposedUnifiedQueue,
   type DiveCollection,
   type DraftCardRecord,
+  type ElementMetricsReport,
   type FormulaClozeSpec,
   type FsrsRatingValue,
   type GentlePostponePlan,
   type HeatmapSummary,
   type ImageClozeSpec,
   type IrNodeRecord,
+  type KnowledgeTreeNode,
   type NodeKind,
   type PdfChapterPlan,
   type PlannedPdfSection,
   type PostponeChange,
   type PushQueuePriority,
   type ReadingAnchorPayload,
+  type RetentionAnalyticsReport,
+  type ReviewLogEntry,
   type ReviewSessionMode,
+  type SpreadPlan,
   type UnifiedFlowRules,
+  type WorkloadForecast,
 } from '@memoflow-siyuan/core';
 import {
   extractAssetImagesFromMarkdown,
   extractPdfAssetFromMarkdown,
   SiYuanKernelClient,
   stripKramdownIal,
+  type SiYuanSqlBlock,
 } from './siyuan-api.js';
 
 export const PETAL_BASE = '/data/storage/petal/memoflow-siyuan';
@@ -54,6 +68,9 @@ export interface PersistedMemoFlowState {
   dives: Record<string, DiveCollection>;
   inactiveRootIds: string[];
   activityEvents: ActivityEvent[];
+  reviewLogs: ReviewLogEntry[];
+  /** Cards rated Again recently for SuperMemo-style Final Drill */
+  sessionFailedBlockIds: string[];
   lastPostponeUndo: {
     appliedAt: number;
     changes: Array<{ blockId: string; previousPostponeUntil: number | null }>;
@@ -73,6 +90,8 @@ export function createEmptyState(): PersistedMemoFlowState {
     dives: {},
     inactiveRootIds: [],
     activityEvents: [],
+    reviewLogs: [],
+    sessionFailedBlockIds: [],
     lastPostponeUndo: null,
   };
 }
@@ -131,6 +150,8 @@ export class MemoFlowRepository {
           dives: parsed.dives ?? {},
           inactiveRootIds: Array.isArray(parsed.inactiveRootIds) ? parsed.inactiveRootIds : [],
           activityEvents: Array.isArray(parsed.activityEvents) ? parsed.activityEvents : [],
+          reviewLogs: Array.isArray(parsed.reviewLogs) ? parsed.reviewLogs : [],
+          sessionFailedBlockIds: Array.isArray(parsed.sessionFailedBlockIds) ? parsed.sessionFailedBlockIds : [],
           lastPostponeUndo: parsed.lastPostponeUndo ?? null,
         };
       } catch {
@@ -327,6 +348,13 @@ export class MemoFlowRepository {
     };
 
     this.state.nodes[node.blockId] = node;
+    if (parentNode && cleanQuote.length >= 4) {
+      const existing = parentNode.extractedQuotes ?? [];
+      const snippet = cleanQuote.slice(0, 160);
+      if (!existing.includes(snippet)) {
+        parentNode.extractedQuotes = [...existing, snippet].slice(-40);
+      }
+    }
     this.recordActivity('extract_create', node.blockId, undefined, nowMs);
     await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
     return node;
@@ -420,6 +448,13 @@ export class MemoFlowRepository {
     };
 
     this.state.nodes[node.blockId] = node;
+    if (parentNode && input.backMd.trim().length >= 2) {
+      const existing = parentNode.extractedQuotes ?? [];
+      const snippet = input.backMd.trim().slice(0, 120);
+      if (!existing.includes(snippet)) {
+        parentNode.extractedQuotes = [...existing, snippet].slice(-40);
+      }
+    }
     this.recordActivity('cloze_create', node.blockId, undefined, nowMs);
     await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
     return node;
@@ -446,7 +481,8 @@ export class MemoFlowRepository {
     await this.load();
     const node = this.state.nodes[blockId];
     if (!node) throw new Error(`闪卡 ${blockId} 不存在`);
-    const res = rateFsrsSnapshot(node.fsrs, rating, nowMs);
+    const stateBefore = node.fsrs?.state ?? 0;
+    const res = rateFsrsSnapshot(node.fsrs, rating, nowMs, this.state.rules.fsrsRequestRetention);
     node.fsrs = res.card;
     node.dueAt = res.dueAt;
     node.postponeUntil = null;
@@ -455,9 +491,280 @@ export class MemoFlowRepository {
     node.lapses = res.card.lapses;
     node.lastHandledAt = nowMs;
 
+    const studyDayKey = computeStudyDayKey(nowMs, this.state.rules.studyTz, this.state.rules.cutoffHour);
+    this.state.reviewLogs.push({
+      id: makeId('rev'),
+      blockId: node.blockId,
+      studyDayKey,
+      reviewedAt: nowMs,
+      rating,
+      stateBefore,
+      scheduledDaysAfter: res.card.scheduled_days,
+    });
+    if (this.state.reviewLogs.length > 5000) {
+      this.state.reviewLogs = this.state.reviewLogs.slice(-5000);
+    }
+
+    // Track Final Drill queue: Again adds to session failed list; Good/Easy clears it
+    if (rating === 1) {
+      if (!this.state.sessionFailedBlockIds.includes(blockId)) {
+        this.state.sessionFailedBlockIds.push(blockId);
+      }
+    } else if (rating >= 3) {
+      this.state.sessionFailedBlockIds = this.state.sessionFailedBlockIds.filter((id) => id !== blockId);
+    }
+
     this.recordActivity('review_item', node.blockId, undefined, nowMs);
     await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
     return node;
+  }
+
+  public async snoozeNode(blockId: string, delayDays: number, nowMs = Date.now()): Promise<IrNodeRecord> {
+    await this.load();
+    const node = this.state.nodes[blockId];
+    if (!node) throw new Error(`节点 ${blockId} 不存在`);
+    const snoozed = scheduleReadingSnooze(delayDays, nowMs);
+    // For FSRS cards only mutate postponeUntil so underlying memory dueAt stays authentic
+    if (node.kind === 'topic' || node.kind === 'excerpt') {
+      node.dueAt = snoozed.dueAt;
+      node.postponeUntil = snoozed.postponeUntil;
+    } else {
+      node.postponeUntil = snoozed.postponeUntil;
+    }
+    await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
+    return node;
+  }
+
+  public async rescheduleNodeToDate(blockId: string, targetDueAt: number): Promise<IrNodeRecord> {
+    await this.load();
+    const node = this.state.nodes[blockId];
+    if (!node) throw new Error(`节点 ${blockId} 不存在`);
+    node.lifecycle = 'active';
+    if (node.kind === 'topic' || node.kind === 'excerpt') {
+      node.dueAt = targetDueAt;
+      node.postponeUntil = null;
+    } else {
+      node.postponeUntil = targetDueAt;
+    }
+    await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
+    return node;
+  }
+
+  public async saveReadingProgress(
+    blockId: string,
+    scrollRatio: number,
+    options: { readingNote?: string; anchorBlockId?: string | null } = {},
+  ): Promise<IrNodeRecord> {
+    await this.load();
+    const node = this.state.nodes[blockId];
+    if (!node) throw new Error(`节点 ${blockId} 不存在`);
+    node.readingScrollRatio = Math.max(0, Math.min(1, Number(scrollRatio.toFixed(4))));
+    if (options.readingNote !== undefined) node.readingNote = options.readingNote.trim() || undefined;
+    if (options.anchorBlockId !== undefined) node.readingAnchorBlockId = options.anchorBlockId;
+    await this.saveState();
+    return node;
+  }
+
+  public async updateBlockMarkdownInline(blockId: string, markdown: string): Promise<void> {
+    await this.load();
+    await this.api.updateBlockMarkdown(blockId, markdown);
+    const node = this.state.nodes[blockId];
+    if (node && (node.kind === 'excerpt' || node.kind === 'topic')) {
+      node.frontMd = markdown;
+      await this.saveState();
+    }
+  }
+
+  public async batchSetPriority(blockIds: string[], priority: PushQueuePriority): Promise<number> {
+    await this.load();
+    const p = normalizePriority(priority);
+    let count = 0;
+    for (const id of blockIds) {
+      const node = this.state.nodes[id];
+      if (!node) continue;
+      node.explicitPriority = p;
+      node.effectivePriority = p;
+      count += 1;
+    }
+    for (const other of Object.values(this.state.nodes)) {
+      if (other.explicitPriority === null) {
+        other.effectivePriority = this.resolvePriorityForPath(null, other.pathNodeIds);
+      }
+    }
+    await this.saveState();
+    return count;
+  }
+
+  public async setBranchPriority(branchRootId: string, priority: PushQueuePriority): Promise<number> {
+    await this.load();
+    const matched = Object.values(this.state.nodes)
+      .filter((n) => n.blockId === branchRootId || n.parentBlockId === branchRootId || n.pathNodeIds.includes(branchRootId))
+      .map((n) => n.blockId);
+    return this.batchSetPriority(matched, priority);
+  }
+
+  public async batchSnooze(blockIds: string[], delayDays: number, nowMs = Date.now()): Promise<number> {
+    await this.load();
+    const snoozed = scheduleReadingSnooze(delayDays, nowMs);
+    const undoRecords: Array<{ blockId: string; previousPostponeUntil: number | null }> = [];
+    for (const id of blockIds) {
+      const node = this.state.nodes[id];
+      if (!node || node.lifecycle !== 'active') continue;
+      undoRecords.push({ blockId: id, previousPostponeUntil: node.postponeUntil });
+      node.postponeUntil = snoozed.postponeUntil;
+    }
+    if (undoRecords.length > 0) {
+      this.state.lastPostponeUndo = { appliedAt: nowMs, changes: undoRecords };
+    }
+    await this.saveState();
+    return undoRecords.length;
+  }
+
+  public async batchBringToToday(blockIds: string[], nowMs = Date.now()): Promise<number> {
+    await this.load();
+    let count = 0;
+    for (const id of blockIds) {
+      const node = this.state.nodes[id];
+      if (!node) continue;
+      node.lifecycle = 'active';
+      node.dueAt = nowMs;
+      node.postponeUntil = null;
+      count += 1;
+    }
+    await this.saveState();
+    return count;
+  }
+
+  public async batchDismiss(blockIds: string[]): Promise<number> {
+    await this.load();
+    let count = 0;
+    for (const id of blockIds) {
+      const node = this.state.nodes[id];
+      if (!node) continue;
+      node.lifecycle = 'dismissed';
+      count += 1;
+    }
+    await this.saveState();
+    return count;
+  }
+
+  public async batchAddToDive(diveId: string, blockIds: string[], nowMs = Date.now()): Promise<DiveCollection> {
+    await this.load();
+    const dive = this.state.dives[diveId];
+    if (!dive) throw new Error(`Dive ${diveId} 不存在`);
+    dive.sourceIds = [...new Set([...dive.sourceIds, ...blockIds.filter(Boolean)])];
+    dive.updatedAt = nowMs;
+    await this.saveState();
+    return dive;
+  }
+
+  public previewSpread(blockIds: string[], spanDays = 7, nowMs = Date.now()): SpreadPlan {
+    return buildSpreadPlan(Object.values(this.state.nodes), blockIds, nowMs, {
+      spanDays,
+      rules: this.state.rules,
+    });
+  }
+
+  public async applySpread(blockIds: string[], spanDays = 7, nowMs = Date.now()): Promise<SpreadPlan> {
+    await this.load();
+    const plan = this.previewSpread(blockIds, spanDays, nowMs);
+    const undoRecords: Array<{ blockId: string; previousPostponeUntil: number | null }> = [];
+    for (const c of plan.changes) {
+      const node = this.state.nodes[c.blockId];
+      if (!node) continue;
+      undoRecords.push({ blockId: c.blockId, previousPostponeUntil: node.postponeUntil });
+      node.postponeUntil = c.newPostponeUntil;
+    }
+    if (undoRecords.length > 0) {
+      this.state.lastPostponeUndo = { appliedAt: nowMs, changes: undoRecords };
+    }
+    await this.saveState();
+    return plan;
+  }
+
+  public getWorkloadForecast(options: { horizonDays?: number; diveId?: string | null; nowMs?: number } = {}): WorkloadForecast {
+    const dive = options.diveId ? this.state.dives[options.diveId] : null;
+    return buildWorkloadForecast(Object.values(this.state.nodes), options.nowMs ?? Date.now(), {
+      horizonDays: options.horizonDays ?? 14,
+      rules: this.state.rules,
+      diveSourceIds: dive ? new Set(dive.sourceIds) : null,
+      inactiveRootIds: new Set(this.state.inactiveRootIds),
+    });
+  }
+
+  public getKnowledgeTree(options: { diveId?: string | null; nowMs?: number } = {}): KnowledgeTreeNode[] {
+    const dive = options.diveId ? this.state.dives[options.diveId] : null;
+    return buildKnowledgeTree(Object.values(this.state.nodes), options.nowMs ?? Date.now(), {
+      rules: this.state.rules,
+      diveSourceIds: dive ? new Set(dive.sourceIds) : null,
+      inactiveRootIds: new Set(this.state.inactiveRootIds),
+    });
+  }
+
+  public getRetentionAnalytics(windowDays = 30, nowMs = Date.now()): RetentionAnalyticsReport {
+    return computeRetentionAnalytics(
+      Object.values(this.state.nodes),
+      this.state.reviewLogs,
+      Object.values(this.state.dives),
+      nowMs,
+      {
+        windowDays,
+        rules: this.state.rules,
+        inactiveRootIds: new Set(this.state.inactiveRootIds),
+      },
+    );
+  }
+
+  public getLeechNodes(diveId?: string | null): IrNodeRecord[] {
+    const dive = diveId ? this.state.dives[diveId] : null;
+    const diveSet = dive ? new Set(dive.sourceIds) : null;
+    const inactiveSet = new Set(this.state.inactiveRootIds);
+    return Object.values(this.state.nodes)
+      .filter((n) => {
+        if (n.lifecycle !== 'active') return false;
+        if (n.pathNodeIds.some((id) => inactiveSet.has(id))) return false;
+        if (diveSet && !diveSet.has(n.blockId) && !diveSet.has(n.rootDocId) && !diveSet.has(n.notebookId) && !n.pathNodeIds.some((id) => diveSet.has(id))) {
+          return false;
+        }
+        return isLeechNode(n, this.state.rules.leechLapseThreshold);
+      })
+      .sort((a, b) => b.lapses - a.lapses || a.effectivePriority - b.effectivePriority);
+  }
+
+  public getFinalDrillNodes(): IrNodeRecord[] {
+    return this.state.sessionFailedBlockIds
+      .map((id) => this.state.nodes[id])
+      .filter((n): n is IrNodeRecord => Boolean(n && n.lifecycle === 'active'));
+  }
+
+  public async clearFinalDrill(): Promise<void> {
+    await this.load();
+    this.state.sessionFailedBlockIds = [];
+    await this.saveState();
+  }
+
+  public async getElementInspector(
+    blockId: string,
+    nowMs = Date.now(),
+  ): Promise<{
+    node: IrNodeRecord;
+    metrics: ElementMetricsReport;
+    recentLogs: ReviewLogEntry[];
+    parentNode: IrNodeRecord | null;
+    childrenNodes: IrNodeRecord[];
+    linkedBlocks: SiYuanSqlBlock[];
+  } | null> {
+    const node = this.state.nodes[blockId];
+    if (!node) return null;
+    const metrics = inspectElementMetrics(node, nowMs, this.state.rules);
+    const recentLogs = this.state.reviewLogs
+      .filter((l) => l.blockId === blockId)
+      .slice(-12)
+      .reverse();
+    const parentNode = node.parentBlockId ? (this.state.nodes[node.parentBlockId] ?? null) : null;
+    const childrenNodes = Object.values(this.state.nodes).filter((n) => n.parentBlockId === blockId);
+    const linkedBlocks = await this.api.getLinkedBlocks(blockId, 12).catch(() => [] as SiYuanSqlBlock[]);
+    return { node, metrics, recentLogs, parentNode, childrenNodes, linkedBlocks };
   }
 
   public async dismissNode(blockId: string): Promise<IrNodeRecord> {

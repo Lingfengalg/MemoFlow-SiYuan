@@ -3,10 +3,14 @@ import assert from 'node:assert/strict';
 import {
   buildGentlePostponePlan,
   buildHeatmapSummary,
+  buildKnowledgeTree,
   buildPdfChapterPlan,
   buildQueueMixCycle,
+  buildSpreadPlan,
+  buildWorkloadForecast,
   cleanExtractedPdfText,
   composeUnifiedFlowQueue,
+  computeRetentionAnalytics,
   computeStudyDayKey,
   createInitialFsrsSnapshot,
   disperseMaterialsHierarchically,
@@ -14,6 +18,8 @@ import {
   getFormulaClozeGroups,
   getImageClozePresentation,
   getReadingIntervalGrowthFactor,
+  inspectElementMetrics,
+  isLeechNode,
   rateFsrsSnapshot,
   renderFormulaClozeLatex,
   renderPdfSectionDocumentMarkdown,
@@ -246,4 +252,122 @@ test('PDF auto-chapter planner builds outline ranges, page-chunk fallback, prior
   assert.equal(flatPlan.sections[2]!.pageStart, 21);
   assert.equal(flatPlan.sections[2]!.pageEnd, 25);
   assert.equal(cleanExtractedPdfText('foo-\nbar   baz'), 'foobar baz');
+});
+
+test('v0.4.0 Workload Forecast, Spread Peak Smoother, Knowledge Tree, Leech & Retention Analytics', () => {
+  const now = Date.UTC(2026, 10, 15, 10, 0, 0); // 18:00 Asia/Shanghai
+  const DAY = 86_400_000;
+
+  const leechCard = makeNode({
+    blockId: 'card_leech',
+    parentBlockId: 'ch_1',
+    pathNodeIds: ['nb_1', 'book_1', 'ch_1', 'card_leech'],
+    kind: 'item',
+    effectivePriority: 3,
+    dueAt: now - 2 * DAY,
+    reps: 6,
+    lapses: 4,
+    fsrs: {
+      ...createInitialFsrsSnapshot(now - 20 * DAY),
+      reps: 6,
+      lapses: 4,
+      state: 2,
+      stability: 4.5,
+      difficulty: 8.8,
+      last_review: new Date(now - 5 * DAY).toISOString(),
+    },
+  });
+
+  const nodes: IrNodeRecord[] = [
+    makeNode({
+      blockId: 'ch_1',
+      parentBlockId: 'book_1',
+      pathNodeIds: ['nb_1', 'book_1', 'ch_1'],
+      title: '线性代数 · 第 1 章',
+      kind: 'topic',
+      effectivePriority: 0,
+      dueAt: now,
+    }),
+    makeNode({
+      blockId: 'ex_1',
+      parentBlockId: 'ch_1',
+      pathNodeIds: ['nb_1', 'book_1', 'ch_1', 'ex_1'],
+      title: '矩阵秩的几何意义',
+      kind: 'excerpt',
+      lifecycle: 'dismissed',
+      effectivePriority: 2,
+      dueAt: now,
+    }),
+    leechCard,
+    makeNode({
+      blockId: 'ch_2',
+      parentBlockId: 'book_1',
+      pathNodeIds: ['nb_1', 'book_1', 'ch_2'],
+      title: '线性代数 · 第 2 章',
+      kind: 'topic',
+      effectivePriority: 5,
+      dueAt: now + 2 * DAY,
+    }),
+    makeNode({
+      blockId: 'ch_3',
+      parentBlockId: 'book_1',
+      pathNodeIds: ['nb_1', 'book_1', 'ch_3'],
+      title: '线性代数 · 第 3 章',
+      kind: 'topic',
+      effectivePriority: 6,
+      dueAt: now + 2 * DAY,
+    }),
+  ];
+
+  // 1. Leech & Element Metrics Inspector
+  assert.equal(isLeechNode(leechCard, 4), true);
+  const metrics = inspectElementMetrics(leechCard, now);
+  assert.equal(metrics.isLeech, true);
+  assert.ok(metrics.overduePressure > 0);
+  assert.equal(metrics.stabilityDays, 4.5);
+  assert.ok(metrics.retrievability !== null && metrics.retrievability > 0 && metrics.retrievability < 1);
+
+  // 2. Dynamic FSRS target retention yields shorter intervals for higher retention
+  const r80 = rateFsrsSnapshot(createInitialFsrsSnapshot(now), 3, now, 0.8);
+  const r95 = rateFsrsSnapshot(createInitialFsrsSnapshot(now), 3, now, 0.95);
+  assert.ok(r95.dueAt <= r80.dueAt, 'Higher target retention should schedule equal or shorter intervals');
+
+  // 3. Workload Forecast
+  const wl = buildWorkloadForecast(nodes, now, { horizonDays: 14, rules: { dailyReadingBudget: 1, dailyFsrsBudget: 1 } });
+  assert.equal(wl.overdueBucket.fsrsCount, 1);
+  assert.equal(wl.days[0]!.readingCount, 1);
+  assert.equal(wl.days[2]!.readingCount, 2);
+  assert.equal(wl.days[2]!.isOverloaded, true);
+
+  // 4. Spread Peak Smoother protects P0 and spreads target items across light days
+  const spread = buildSpreadPlan(nodes, ['ch_1', 'ch_2', 'ch_3'], now, { spanDays: 5 });
+  assert.equal(spread.protectedCount, 1); // ch_1 is P0
+  assert.equal(spread.changes.length, 2);
+  assert.notEqual(spread.changes[0]!.shiftDays, spread.changes[1]!.shiftDays);
+
+  // 5. Knowledge Tree collapses shared PDF book chapters under inferred virtual book root
+  const tree = buildKnowledgeTree(nodes, now);
+  assert.equal(tree.length, 1);
+  assert.equal(tree[0]!.isVirtualGroup, true);
+  assert.equal(tree[0]!.title, '线性代数');
+  assert.equal(tree[0]!.stats.totalNodes, 5);
+  assert.equal(tree[0]!.stats.dismissedNodes, 1);
+  assert.equal(tree[0]!.stats.leechCount, 1);
+
+  // 6. Retention Analytics & Dive progress
+  const analytics = computeRetentionAnalytics(
+    nodes,
+    [
+      { id: 'r1', blockId: 'card_leech', studyDayKey: '2026-11-15', reviewedAt: now - 1000, rating: 1, stateBefore: 2, scheduledDaysAfter: 0 },
+      { id: 'r2', blockId: 'card_leech', studyDayKey: '2026-11-15', reviewedAt: now - 500, rating: 3, stateBefore: 3, scheduledDaysAfter: 2 },
+      { id: 'r3', blockId: 'card_leech', studyDayKey: '2026-11-15', reviewedAt: now - 100, rating: 4, stateBefore: 2, scheduledDaysAfter: 5 },
+    ],
+    [{ id: 'd1', name: '线代教材', description: '', sourceIds: ['book_1'], createdAt: now, updatedAt: now }],
+    now,
+  );
+  assert.equal(analytics.totalReviews, 3);
+  assert.equal(analytics.againCount, 1);
+  assert.ok(analytics.trueRetention !== null && Math.abs(analytics.trueRetention - 2 / 3) < 1e-6);
+  assert.equal(analytics.diveProgress[0]!.totalNodes, 5);
+  assert.equal(analytics.diveProgress[0]!.dismissedNodes, 1);
 });

@@ -472,13 +472,42 @@ try {
   const restored = await repo.undoLastPostpone();
   assert.equal(restored, sweep.autoPostponedCount, 'Auto-postpone must remain 1-click undoable');
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.3.0 PHYSICAL PDF SPLIT) PASSED!', {
+  // 8. v0.4.0 SuperMemo/Foliole Grade Panel & Engine Verification on real SiYuan:
+  //    - Reading Point persistence + Extracted quotes tracking
+  //    - Workload Forecast + Spread Peak Smoother + 1-click Undo
+  //    - Knowledge Tree + Retention Analytics + Final Drill + Element Inspector (with real SiYuan backlink query!)
+  await repo.saveReadingProgress(docId, 0.62, { readingNote: '读到奇异值非负性证明' });
+  assert.equal(repo.state.nodes[docId].readingScrollRatio, 0.62);
+  assert.ok((repo.state.nodes[docId].extractedQuotes?.length ?? 0) >= 1, 'Parent topic should record extracted quotes');
+
+  await repo.rateFsrsNode(imageCard.blockId, 1); // Again -> triggers Final Drill
+  assert.ok(repo.getFinalDrillNodes().some((n) => n.blockId === imageCard.blockId), 'Again rating must enqueue Final Drill');
+  const retentionReport = repo.getRetentionAnalytics(30);
+  assert.ok(retentionReport.totalReviews >= 2, 'Review logs must be recorded for True Retention analytics');
+
+  const workload = repo.getWorkloadForecast({ horizonDays: 14 });
+  assert.equal(workload.days.length, 14);
+  const spreadPlan = await repo.applySpread(imported.createdSectionDocIds, 7);
+  assert.ok(spreadPlan.changes.length >= 2, 'Spread must distribute multiple chapters');
+  const spreadUndone = await repo.undoLastPostpone();
+  assert.equal(spreadUndone, spreadPlan.changes.length, 'Spread must be 1-click undoable');
+
+  const kTree = repo.getKnowledgeTree();
+  assert.ok(kTree.length >= 1, 'Knowledge tree must construct hierarchy');
+  const inspector = await repo.getElementInspector(docId);
+  assert.ok(inspector && inspector.childrenNodes.length >= 2, 'Element inspector must expose bloodline children');
+  assert.ok(Array.isArray(inspector.linkedBlocks), 'Element inspector must query SiYuan bi-directional links safely');
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.4.0 WORKLOAD/TREE/INSPECTOR/PROTYLE-READY) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,
     splitChapterPdfsVerified: Object.keys(sectionPdfAssetPaths).length,
     autoEnrolled: sweep.autoEnrolledIds.length,
     autoPostponedAndUndone: sweep.autoPostponedCount,
+    spreadAndUndone: spreadPlan.changes.length,
+    knowledgeTreeRoots: kTree.length,
+    trueRetentionReviews: retentionReport.totalReviews,
     todayScore: progress.todayScore,
     pngBytesVerified: mcpAnchor.images[0].bytes,
   });

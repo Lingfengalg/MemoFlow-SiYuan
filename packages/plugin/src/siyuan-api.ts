@@ -251,6 +251,38 @@ export class SiYuanKernelClient implements SiYuanApiTransport {
     return createdId;
   }
 
+  public async updateBlockMarkdown(blockId: string, markdown: string): Promise<void> {
+    await this.postJson('/api/block/updateBlock', {
+      dataType: 'markdown',
+      data: markdown,
+      id: blockId,
+    });
+  }
+
+  /**
+   * Queries SiYuan native bi-directional links (backlinks + forward references) for a block/document.
+   * Powers SiYuan-native associative review (Neural Review equivalent).
+   */
+  public async getLinkedBlocks(blockId: string, limit = 16): Promise<SiYuanSqlBlock[]> {
+    const safeId = blockId.replace(/'/g, "''");
+    const [backlinks, forward] = await Promise.all([
+      this.querySql(
+        `SELECT DISTINCT b.id, b.parent_id, b.root_id, b.box, b.path, b.hpath, b.type, b.subtype, b.content, b.markdown FROM blocks b INNER JOIN refs r ON b.id = r.block_id WHERE r.def_block_id = '${safeId}' OR r.def_block_root_id = '${safeId}' LIMIT ${limit}`,
+      ).catch(() => [] as SiYuanSqlBlock[]),
+      this.querySql(
+        `SELECT DISTINCT b.id, b.parent_id, b.root_id, b.box, b.path, b.hpath, b.type, b.subtype, b.content, b.markdown FROM blocks b INNER JOIN refs r ON b.id = r.def_block_id WHERE r.block_id = '${safeId}' OR r.root_id = '${safeId}' LIMIT ${limit}`,
+      ).catch(() => [] as SiYuanSqlBlock[]),
+    ]);
+    const seen = new Set<string>([blockId]);
+    const out: SiYuanSqlBlock[] = [];
+    for (const row of [...forward, ...backlinks]) {
+      if (!row?.id || seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push(row);
+    }
+    return out.slice(0, limit);
+  }
+
   public async getSurroundingBlocks(rootDocId: string, targetBlockId: string, windowSize = 3): Promise<SiYuanSqlBlock[]> {
     const safeDoc = rootDocId.replace(/'/g, "''");
     const rows = await this.querySql(
