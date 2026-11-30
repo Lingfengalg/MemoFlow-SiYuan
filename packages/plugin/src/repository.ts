@@ -1,4 +1,6 @@
 import {
+  buildActiveExamPriorityBoosts,
+  buildExamDeadlineSchedulePlan,
   buildGentlePostponePlan,
   buildHeatmapSummary,
   buildKnowledgeTree,
@@ -6,20 +8,24 @@ import {
   buildWorkloadForecast,
   composeUnifiedFlowQueue,
   computeRetentionAnalytics,
+  computeSmartTriagePlan,
   computeStudyDayKey,
   createInitialFsrsSnapshot,
   DEFAULT_ACTIVITY_SCORES,
   DEFAULT_AUTOMATION_CONFIG,
   DEFAULT_UNIFIED_FLOW_RULES,
+  evaluateExamGoalProgress,
   inspectElementMetrics,
   isLeechNode,
   normalizePriority,
   optimizeFsrsWeightsFromLogs,
   rateFsrsSnapshot,
   renderPdfSectionDocumentMarkdown,
+  resolveExamGoalNodes,
   resolveInheritedPriority,
   scheduleReadingAdvance,
   scheduleReadingSnooze,
+  selectMockExamQuestions,
   splitMarkdownIntoSections,
   type ActivityEvent,
   type ActivityEventType,
@@ -30,6 +36,9 @@ import {
   type DraftCardRecord,
   type ElementMetricsReport,
   type EpubChapterPlan,
+  type ExamDeadlinePlan,
+  type ExamGoal,
+  type ExamGoalProgressReport,
   type FormulaClozeSpec,
   type FsrsOptimizationResult,
   type FsrsRatingValue,
@@ -40,6 +49,9 @@ import {
   type IrNodeRecord,
   type KnowledgeTreeNode,
   type MarkdownSplitPlan,
+  type MockExamAnswerRecord,
+  type MockExamSessionRecord,
+  type MockExamStrategy,
   type NodeKind,
   type PdfChapterPlan,
   type PlannedPdfSection,
@@ -49,6 +61,7 @@ import {
   type RetentionAnalyticsReport,
   type ReviewLogEntry,
   type ReviewSessionMode,
+  type SmartTriageResult,
   type SplitMarkdownOptions,
   type SpreadPlan,
   type UnifiedFlowRules,
@@ -73,6 +86,7 @@ export interface PersistedMemoFlowState {
   automation: AutomationConfig;
   nodes: Record<string, IrNodeRecord>;
   dives: Record<string, DiveCollection>;
+  examGoals: Record<string, ExamGoal>;
   inactiveRootIds: string[];
   activityEvents: ActivityEvent[];
   reviewLogs: ReviewLogEntry[];
@@ -95,6 +109,7 @@ export function createEmptyState(): PersistedMemoFlowState {
     },
     nodes: {},
     dives: {},
+    examGoals: {},
     inactiveRootIds: [],
     activityEvents: [],
     reviewLogs: [],
@@ -155,6 +170,7 @@ export class MemoFlowRepository {
           },
           nodes: parsed.nodes ?? {},
           dives: parsed.dives ?? {},
+          examGoals: parsed.examGoals ?? {},
           inactiveRootIds: Array.isArray(parsed.inactiveRootIds) ? parsed.inactiveRootIds : [],
           activityEvents: Array.isArray(parsed.activityEvents) ? parsed.activityEvents : [],
           reviewLogs: Array.isArray(parsed.reviewLogs) ? parsed.reviewLogs : [],
@@ -1216,7 +1232,20 @@ export class MemoFlowRepository {
   }
 
   public previewGentlePostpone(nowMs = Date.now()): GentlePostponePlan {
-    return buildGentlePostponePlan(Object.values(this.state.nodes), nowMs);
+    const allNodes = Object.values(this.state.nodes);
+    const examBoosts = buildActiveExamPriorityBoosts(
+      Object.values(this.state.examGoals),
+      allNodes,
+      Object.values(this.state.dives),
+      nowMs,
+    );
+    // Elevate exam goal nodes during postpone planning so active exams are strictly protected!
+    const effectiveNodes = allNodes.map((n) => {
+      const b = examBoosts.get(n.blockId);
+      if (!b || b.priority >= n.effectivePriority) return n;
+      return { ...n, effectivePriority: b.priority };
+    });
+    return buildGentlePostponePlan(effectiveNodes, nowMs);
   }
 
   public async applyGentlePostpone(nowMs = Date.now()): Promise<{ appliedCount: number; changes: PostponeChange[] }> {
@@ -1385,9 +1414,264 @@ export class MemoFlowRepository {
     await this.saveDrafts();
   }
 
+  // ==================== Exam Goals, Timed Mock Exams & Smart Time-Budget Triage ====================
+
+  public previewSmartTimeTriage(budgetMinutes?: number, nowMs = Date.now()): SmartTriageResult {
+    const todayKey = computeStudyDayKey(nowMs, this.state.rules.studyTz, this.state.rules.cutoffHour);
+    let processedReadingToday = 0;
+    let processedFsrsToday = 0;
+    for (const ev of this.state.activityEvents) {
+      if (ev.studyDayKey !== todayKey) continue;
+      if (ev.type === 'advance_reading') processedReadingToday += 1;
+      if (ev.type === 'review_item') processedFsrsToday += 1;
+    }
+    return computeSmartTriagePlan(Object.values(this.state.nodes), nowMs, {
+      budgetMinutes: budgetMinutes ?? this.state.rules.dailyTimeBudgetMinutes ?? 45,
+      rules: this.state.rules,
+      examGoals: Object.values(this.state.examGoals),
+      dives: Object.values(this.state.dives),
+      inactiveRootIds: new Set(this.state.inactiveRootIds),
+      processedReadingToday,
+      processedFsrsToday,
+    });
+  }
+
+  public async applySmartTimeTriage(budgetMinutes?: number, nowMs = Date.now()): Promise<SmartTriageResult> {
+    await this.load();
+    const plan = this.previewSmartTimeTriage(budgetMinutes, nowMs);
+    if (plan.deferredChanges.length > 0) {
+      const undoRecords: Array<{ blockId: string; previousPostponeUntil: number | null }> = [];
+      for (const c of plan.deferredChanges) {
+        const node = this.state.nodes[c.blockId];
+        if (!node) continue;
+        undoRecords.push({ blockId: c.blockId, previousPostponeUntil: node.postponeUntil });
+        node.postponeUntil = c.newPostponeUntil;
+      }
+      this.state.lastPostponeUndo = { appliedAt: nowMs, changes: undoRecords };
+      await this.saveState();
+    }
+    return plan;
+  }
+
+  public async createExamGoal(
+    input: {
+      name: string;
+      description?: string;
+      examDateMs: number;
+      sourceIds: string[];
+      targetPriority?: PushQueuePriority;
+      targetRetention?: number;
+      dailyMinutesBudget?: number;
+      bufferDaysBeforeExam?: number;
+      applyDeadlineScheduleNow?: boolean;
+    },
+    nowMs = Date.now(),
+  ): Promise<ExamGoal> {
+    await this.load();
+    const name = input.name.trim();
+    if (!name) throw new Error('考试目标名称不能为空');
+    const goal: ExamGoal = {
+      id: makeId('exam'),
+      name,
+      description: input.description?.trim() ?? '',
+      examDateMs: input.examDateMs,
+      targetPriority: normalizePriority(input.targetPriority ?? 1),
+      targetRetention: Math.max(0.8, Math.min(0.97, input.targetRetention ?? 0.94)),
+      sourceIds: [...new Set(input.sourceIds.filter(Boolean))],
+      dailyMinutesBudget: Math.max(10, Math.min(360, Math.round(input.dailyMinutesBudget ?? 45))),
+      bufferDaysBeforeExam: Math.max(0, Math.min(7, Math.round(input.bufferDaysBeforeExam ?? 2))),
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      mockSessions: [],
+    };
+    this.state.examGoals[goal.id] = goal;
+    await this.saveState();
+    if (input.applyDeadlineScheduleNow !== false && goal.sourceIds.length > 0) {
+      await this.applyExamDeadlinePlan(goal.id, nowMs);
+    }
+    return goal;
+  }
+
+  public async updateExamGoal(
+    goalId: string,
+    patch: Partial<Omit<ExamGoal, 'id' | 'createdAt' | 'mockSessions'>>,
+    nowMs = Date.now(),
+  ): Promise<ExamGoal> {
+    await this.load();
+    const goal = this.state.examGoals[goalId];
+    if (!goal) throw new Error(`考试目标 ${goalId} 不存在`);
+    Object.assign(goal, {
+      ...patch,
+      ...(patch.sourceIds ? { sourceIds: [...new Set(patch.sourceIds.filter(Boolean))] } : {}),
+      ...(patch.targetPriority !== undefined ? { targetPriority: normalizePriority(patch.targetPriority) } : {}),
+      updatedAt: nowMs,
+    });
+    await this.saveState();
+    return goal;
+  }
+
+  public async deleteExamGoal(goalId: string): Promise<void> {
+    await this.load();
+    delete this.state.examGoals[goalId];
+    await this.saveState();
+  }
+
+  public getExamGoalReports(nowMs = Date.now()): ExamGoalProgressReport[] {
+    const allNodes = Object.values(this.state.nodes);
+    const dives = Object.values(this.state.dives);
+    return Object.values(this.state.examGoals)
+      .map((goal) => evaluateExamGoalProgress(goal, allNodes, dives, nowMs, this.state.rules))
+      .sort((a, b) => a.goal.examDateMs - b.goal.examDateMs);
+  }
+
+  public async applyExamDeadlinePlan(goalId: string, nowMs = Date.now()): Promise<ExamDeadlinePlan> {
+    await this.load();
+    const goal = this.state.examGoals[goalId];
+    if (!goal) throw new Error(`考试目标 ${goalId} 不存在`);
+    const plan = buildExamDeadlineSchedulePlan(
+      goal,
+      Object.values(this.state.nodes),
+      Object.values(this.state.dives),
+      nowMs,
+    );
+    for (const u of plan.updates) {
+      const node = this.state.nodes[u.blockId];
+      if (!node) continue;
+      node.explicitPriority = u.newPriority;
+      node.effectivePriority = u.newPriority;
+      node.dueAt = u.newDueAt;
+      node.postponeUntil = null;
+    }
+    await this.saveState();
+    return plan;
+  }
+
+  public selectExamMockQuestions(
+    goalId: string,
+    options: { questionCount?: number; strategy?: MockExamStrategy; includeReadingPrompts?: boolean; nowMs?: number } = {},
+  ): IrNodeRecord[] {
+    const goal = this.state.examGoals[goalId];
+    if (!goal) throw new Error(`考试目标 ${goalId} 不存在`);
+    return selectMockExamQuestions(
+      goal,
+      Object.values(this.state.nodes),
+      Object.values(this.state.dives),
+      options.nowMs ?? Date.now(),
+      {
+        questionCount: options.questionCount,
+        strategy: options.strategy,
+        includeReadingPrompts: options.includeReadingPrompts,
+        rules: this.state.rules,
+      },
+    );
+  }
+
+  public async recordMockExamSession(
+    goalId: string,
+    input: {
+      startedAt: number;
+      finishedAt: number;
+      durationLimitSec: number;
+      answers: MockExamAnswerRecord[];
+      syncToFsrs?: boolean;
+    },
+  ): Promise<MockExamSessionRecord> {
+    await this.load();
+    const goal = this.state.examGoals[goalId];
+    if (!goal) throw new Error(`考试目标 ${goalId} 不存在`);
+
+    const totalQuestions = input.answers.length;
+    const correctCount = input.answers.filter((a) => a.rating >= 3).length;
+    const scorePct = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
+    const weakBlockIds = input.answers.filter((a) => a.rating <= 2).map((a) => a.blockId);
+    const elapsedSec = Math.max(1, Math.round((input.finishedAt - input.startedAt) / 1000));
+    const syncToFsrs = input.syncToFsrs !== false;
+
+    const session: MockExamSessionRecord = {
+      id: makeId('mock'),
+      goalId,
+      startedAt: input.startedAt,
+      finishedAt: input.finishedAt,
+      durationLimitSec: input.durationLimitSec,
+      elapsedSec,
+      totalQuestions,
+      correctCount,
+      scorePct,
+      weakBlockIds,
+      syncedToFsrs: syncToFsrs,
+      answers: input.answers,
+    };
+
+    goal.mockSessions.push(session);
+    if (goal.mockSessions.length > 50) goal.mockSessions = goal.mockSessions.slice(-50);
+
+    if (syncToFsrs) {
+      for (const ans of input.answers) {
+        const node = this.state.nodes[ans.blockId];
+        if (!node) continue;
+        if (node.kind === 'item' || node.kind === 'exercise') {
+          // Use the exam goal's elevated target retention so exam cards stay sharp!
+          const res = rateFsrsSnapshot(
+            node.fsrs,
+            ans.rating,
+            input.finishedAt,
+            goal.targetRetention,
+            this.state.rules.fsrsCustomWeights,
+          );
+          const stateBefore = node.fsrs?.state ?? 0;
+          node.fsrs = res.card;
+          node.dueAt = res.dueAt;
+          node.postponeUntil = null;
+          node.intervalMs = res.intervalMs;
+          node.reps = res.card.reps;
+          node.lapses = res.card.lapses;
+          node.lastHandledAt = input.finishedAt;
+
+          const dayKey = computeStudyDayKey(input.finishedAt, this.state.rules.studyTz, this.state.rules.cutoffHour);
+          this.state.reviewLogs.push({
+            id: makeId('rev'),
+            blockId: node.blockId,
+            studyDayKey: dayKey,
+            reviewedAt: input.finishedAt,
+            rating: ans.rating,
+            stateBefore,
+            scheduledDaysAfter: res.card.scheduled_days,
+          });
+          if (ans.rating <= 2 && !this.state.sessionFailedBlockIds.includes(node.blockId)) {
+            this.state.sessionFailedBlockIds.push(node.blockId);
+          } else if (ans.rating >= 3) {
+            this.state.sessionFailedBlockIds = this.state.sessionFailedBlockIds.filter((id) => id !== node.blockId);
+          }
+        } else if (ans.rating <= 2) {
+          // Weak reading topic/excerpt gets pulled right back to today for re-reading!
+          node.dueAt = input.finishedAt;
+          node.postponeUntil = null;
+          node.effectivePriority = Math.min(node.effectivePriority, goal.targetPriority) as PushQueuePriority;
+        }
+      }
+      if (this.state.reviewLogs.length > 5000) {
+        this.state.reviewLogs = this.state.reviewLogs.slice(-5000);
+      }
+    }
+
+    // Award focus & testing study score on Luogu heatmap
+    const score = Math.max(5, Math.min(30, totalQuestions * 2));
+    this.recordActivity('focus_chunk', null, score, input.finishedAt);
+    await this.saveState();
+    return session;
+  }
+
   // ==================== Queue, Heatmap & Focus ====================
 
-  public getUnifiedFlow(options: { mode?: ReviewSessionMode; diveId?: string | null; nowMs?: number } = {}): ComposedUnifiedQueue {
+  public getUnifiedFlow(
+    options: {
+      mode?: ReviewSessionMode;
+      diveId?: string | null;
+      examGoalId?: string | null;
+      timeBudgetMinutes?: number | null;
+      nowMs?: number;
+    } = {},
+  ): ComposedUnifiedQueue {
     const nowMs = options.nowMs ?? Date.now();
     const todayKey = computeStudyDayKey(nowMs, this.state.rules.studyTz, this.state.rules.cutoffHour);
     let processedReadingToday = 0;
@@ -1398,18 +1682,36 @@ export class MemoFlowRepository {
       if (ev.type === 'review_item') processedFsrsToday += 1;
     }
 
-    const dive = options.diveId ? this.state.dives[options.diveId] : null;
-    const diveSourceIds = dive ? new Set(dive.sourceIds) : null;
+    const allNodes = Object.values(this.state.nodes);
+    const allDives = Object.values(this.state.dives);
+    const examBoosts = buildActiveExamPriorityBoosts(
+      Object.values(this.state.examGoals),
+      allNodes,
+      allDives,
+      nowMs,
+    );
+
+    let scopeIds: Set<string> | null = null;
+    if (options.examGoalId && this.state.examGoals[options.examGoalId]) {
+      const matched = resolveExamGoalNodes(this.state.examGoals[options.examGoalId]!, allNodes, allDives);
+      scopeIds = new Set(matched.map((n) => n.blockId));
+      // Add sentinel so an empty exam goal isolates cleanly instead of falling back to global library
+      if (scopeIds.size === 0) scopeIds.add('__empty_exam_scope__');
+    } else if (options.diveId && this.state.dives[options.diveId]) {
+      scopeIds = new Set(this.state.dives[options.diveId]!.sourceIds);
+    }
 
     const composed = composeUnifiedFlowQueue({
-      nodes: Object.values(this.state.nodes),
+      nodes: allNodes,
       nowMs,
       mode: options.mode ?? 'recommended',
       rules: this.state.rules,
       processedReadingToday,
       processedFsrsToday,
-      diveSourceIds,
+      diveSourceIds: scopeIds,
       inactiveRootIds: new Set(this.state.inactiveRootIds),
+      examPriorityBoosts: examBoosts,
+      timeBudgetMinutes: options.timeBudgetMinutes ?? null,
     });
 
     composed.stats.draftsCount = this.drafts.filter((d) => d.status === 'pending').length;

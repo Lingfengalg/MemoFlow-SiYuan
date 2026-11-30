@@ -11,3 +11,4 @@ export * from './analytics.js';
 export * from './splitter.js';
 export * from './fsrs-optimizer.js';
 export * from './importers.js';
+export * from './exam-planner.js';

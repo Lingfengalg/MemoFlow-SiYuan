@@ -3,7 +3,7 @@ import type { MemoFlowRepository } from '../repository.js';
 import { escapeHtml } from './render-helpers.js';
 
 export interface DockPanelCallbacks {
-  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation' }) => void;
+  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'exams' | 'drafts' | 'dives' | 'automation' }) => void;
   onOpenPdfAutoImport: () => void;
   onOpenExternalImport: () => void;
   onCaptureCurrentBlock: () => Promise<void>;
@@ -32,6 +32,7 @@ export class DockPanelController {
     const flow = this.repo.getUnifiedFlow({ mode: 'recommended' });
     const hm = this.repo.getHeatmap(98);
     const analytics = this.repo.getRetentionAnalytics(30);
+    const examReports = this.repo.getExamGoalReports();
     const drillCount = this.repo.getFinalDrillNodes().length;
     const anchor = this.repo.activeAnchor;
 
@@ -68,10 +69,18 @@ export class DockPanelController {
                 </div>`
               : ''
           }
+          ${
+            examReports.length > 0
+              ? `<div style="margin-bottom:8px;padding:6px 8px;border-radius:7px;background:var(--mf-accent-tint);border:1px solid var(--mf-accent);font-size:12px;">
+                  <strong>🎯 ${escapeHtml(examReports[0]!.goal.name)}</strong> · 剩 <strong>${examReports[0]!.daysLeft}</strong> 天 · 就绪 <strong>${examReports[0]!.readinessPct}%</strong>
+                </div>`
+              : ''
+          }
           <div style="display:flex;gap:6px;margin-bottom:6px;">
-            <button id="mf-dock-open" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;" type="button">进入工作台</button>
+            <button id="mf-dock-open" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;" type="button">工作台</button>
+            <button id="mf-dock-exams" class="mf-btn" type="button">🎯考试</button>
             <button id="mf-dock-queue" class="mf-btn" type="button">排程</button>
-            <button id="mf-dock-tree" class="mf-btn" type="button">知识树</button>
+            <button id="mf-dock-tree" class="mf-btn" type="button">树</button>
           </div>
           ${
             flow.queue.length > 0
@@ -145,6 +154,7 @@ export class DockPanelController {
     `;
 
     this.container.querySelector('#mf-dock-open')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'flow' }));
+    this.container.querySelector('#mf-dock-exams')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'exams' }));
     this.container.querySelector('#mf-dock-queue')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'queue' }));
     this.container.querySelector('#mf-dock-tree')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'tree' }));
     this.container.querySelector('#mf-dock-pdf-auto')!.addEventListener('click', () => this.callbacks.onOpenPdfAutoImport());

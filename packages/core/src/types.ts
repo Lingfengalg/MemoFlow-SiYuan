@@ -35,6 +35,8 @@ export interface UnifiedFlowRules {
   fsrsRequestRetention?: number;
   /** Optional personalized 21-parameter FSRS-6 weights fitted from user reviewLogs */
   fsrsCustomWeights?: number[] | null;
+  /** Daily available study time target in minutes for smart time-budget triage (default 45m) */
+  dailyTimeBudgetMinutes?: number;
   /** Lapses threshold to flag an item as a Leech (default 4) */
   leechLapseThreshold?: number;
 }
@@ -140,6 +142,49 @@ export interface DiveCollection {
   sourceIds: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface MockExamAnswerRecord {
+  blockId: string;
+  title: string;
+  rating: FsrsRatingValue;
+  spentSec: number;
+}
+
+export interface MockExamSessionRecord {
+  id: string;
+  goalId: string;
+  startedAt: number;
+  finishedAt: number;
+  durationLimitSec: number;
+  elapsedSec: number;
+  totalQuestions: number;
+  correctCount: number;
+  scorePct: number;
+  weakBlockIds: string[];
+  syncedToFsrs: boolean;
+  answers: MockExamAnswerRecord[];
+}
+
+export interface ExamGoal {
+  id: string;
+  name: string;
+  description: string;
+  /** Target exam timestamp (UTC ms) */
+  examDateMs: number;
+  /** Priority assigned to goal materials (default 1; auto-protected from defer) */
+  targetPriority: PushQueuePriority;
+  /** Elevated target retention for exam materials (default 0.94) */
+  targetRetention: number;
+  /** Selected Notebook IDs, Dive IDs, Doc IDs, or Block IDs included in the exam syllabus */
+  sourceIds: string[];
+  /** Daily minutes dedicated to this exam */
+  dailyMinutesBudget: number;
+  /** Buffer days reserved before exam date for final mock tests & review (default 2) */
+  bufferDaysBeforeExam: number;
+  createdAt: number;
+  updatedAt: number;
+  mockSessions: MockExamSessionRecord[];
 }
 
 export interface ReadingAnchorPayload {
@@ -251,5 +296,6 @@ export const DEFAULT_UNIFIED_FLOW_RULES: Readonly<UnifiedFlowRules> = Object.fre
   dailyStreakTarget: 20,
   fsrsRequestRetention: 0.9,
   fsrsCustomWeights: null,
+  dailyTimeBudgetMinutes: 45,
   leechLapseThreshold: 4,
 });

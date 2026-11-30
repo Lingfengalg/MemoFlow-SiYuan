@@ -17,6 +17,7 @@ import {
 import type { MemoFlowRepository } from '../repository.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ClozeModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
+import { renderExamGoalPanel } from './ExamGoalPanel.js';
 import { openExternalImportModal } from './ExternalImportModal.js';
 import { mountInlinePdfStage, type InlinePdfStageHandle } from './InlinePdfStage.js';
 import { openKeyboardHelpModal } from './KeyboardHelpModal.js';
@@ -41,7 +42,7 @@ export interface FlowWorkspaceCallbacks {
   onStateChanged: () => void;
 }
 
-export type WorkspaceView = 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation';
+export type WorkspaceView = 'flow' | 'queue' | 'tree' | 'exams' | 'drafts' | 'dives' | 'automation';
 type FlowQueueFilter = 'normal' | 'final-drill' | 'leech';
 type ReadingStageMode = 'prose' | 'pdf' | 'protyle' | 'markdown';
 
@@ -51,6 +52,8 @@ export class FlowWorkspaceController {
   private readingStageMode: ReadingStageMode = 'prose';
   private mobileRailOpen = false;
   private activeDiveId: string | null = null;
+  private activeExamGoalId: string | null = null;
+  private sessionTimeBudgetMinutes: number | null = null;
   private view: WorkspaceView = 'flow';
   private selectedBlockId: string | null = null;
   private revealed = false;
@@ -127,6 +130,7 @@ export class FlowWorkspaceController {
       isLeech: isLeechNode(node, this.repo.state.rules.leechLapseThreshold),
       overduePressure: 0,
       effectiveDueAt: node.dueAt ?? nowMs,
+      estimatedSec: node.kind === 'item' ? 25 : 120,
       node,
     }));
   }
@@ -146,7 +150,12 @@ export class FlowWorkspaceController {
         return;
       }
 
-      const flow = this.repo.getUnifiedFlow({ mode: this.mode, diveId: this.activeDiveId });
+      const flow = this.repo.getUnifiedFlow({
+        mode: this.mode,
+        diveId: this.activeDiveId,
+        examGoalId: this.activeExamGoalId,
+        timeBudgetMinutes: this.sessionTimeBudgetMinutes,
+      });
       const activeQueue = this.getActiveQueueEntries(flow);
       const curIdx = this.selectedBlockId
         ? activeQueue.findIndex((x) => x.blockId === this.selectedBlockId)
@@ -299,9 +308,20 @@ export class FlowWorkspaceController {
 
   public async render(): Promise<void> {
     this.destroyEmbeddedProtyle();
-    const flow = this.repo.getUnifiedFlow({ mode: this.mode, diveId: this.activeDiveId });
+    const flow = this.repo.getUnifiedFlow({
+      mode: this.mode,
+      diveId: this.activeDiveId,
+      examGoalId: this.activeExamGoalId,
+      timeBudgetMinutes: this.sessionTimeBudgetMinutes,
+    });
     const pendingDrafts = this.repo.drafts.filter((d) => d.status === 'pending');
     const dives = Object.values(this.repo.state.dives);
+    const exams = Object.values(this.repo.state.examGoals);
+    const activeScopeValue = this.activeExamGoalId
+      ? `exam:${this.activeExamGoalId}`
+      : this.activeDiveId
+        ? `dive:${this.activeDiveId}`
+        : '';
 
     this.container.innerHTML = '';
     const root = document.createElement('div');
@@ -320,15 +340,22 @@ export class FlowWorkspaceController {
         </div>
       </div>
       <div class="mf-toolbar-right">
-        <select class="mf-select" id="mf-dive-select" title="选择 Dive 专题深潜范围">
+        <select class="mf-select" id="mf-dive-select" title="选择考试冲刺或 Dive 专题范围">
           <option value="">全部资料库</option>
+          ${exams
+            .map(
+              (ex) =>
+                `<option value="exam:${escapeHtml(ex.id)}" ${activeScopeValue === `exam:${ex.id}` ? 'selected' : ''}>🎯 考试: ${escapeHtml(ex.name)}</option>`,
+            )
+            .join('')}
           ${dives
             .map(
               (d) =>
-                `<option value="${escapeHtml(d.id)}" ${this.activeDiveId === d.id ? 'selected' : ''}>Dive: ${escapeHtml(d.name)}</option>`,
+                `<option value="dive:${escapeHtml(d.id)}" ${activeScopeValue === `dive:${d.id}` ? 'selected' : ''}>📚 Dive: ${escapeHtml(d.name)}</option>`,
             )
             .join('')}
         </select>
+        <button class="mf-btn ${this.view === 'exams' ? 'mf-btn--primary' : ''}" id="mf-btn-exams" type="button">🎯 考试目标 (${exams.length})</button>
         <button class="mf-btn ${this.view === 'queue' ? 'mf-btn--primary' : ''}" id="mf-btn-queue" type="button">队列与排程 (${flow.queue.length})</button>
         <button class="mf-btn ${this.view === 'tree' ? 'mf-btn--primary' : ''}" id="mf-btn-tree" type="button">知识树与统计</button>
         <button class="mf-btn mf-btn--primary" id="mf-btn-pdf-auto" type="button">大 PDF 拆章</button>
@@ -336,7 +363,7 @@ export class FlowWorkspaceController {
         <button class="mf-btn ${this.view === 'dives' ? 'mf-btn--primary' : ''}" id="mf-btn-dives" type="button">Dive (${dives.length})</button>
         <button class="mf-btn ${this.view === 'drafts' ? 'mf-btn--primary' : ''}" id="mf-btn-drafts" type="button">AI 草稿 (${pendingDrafts.length})</button>
         <button class="mf-btn ${this.view === 'automation' ? 'mf-btn--primary' : ''}" id="mf-btn-auto" type="button">自动化</button>
-        <button class="mf-btn" id="mf-btn-postpone" type="button">防崩盘顺延</button>
+        <button class="mf-btn" id="mf-btn-postpone" type="button">⚖ 控量顺延</button>
         <button class="mf-btn" id="mf-btn-kb" title="SuperMemo 极客快捷键速查 (?)" type="button">⌨</button>
         ${this.view === 'flow' ? `<button class="mf-btn mf-mobile-queue-toggle" id="mf-btn-mob-rail" type="button">☰ 队列 (${flow.queue.length})</button>` : ''}
       </div>
@@ -355,9 +382,23 @@ export class FlowWorkspaceController {
 
     (header.querySelector('#mf-dive-select') as HTMLSelectElement).addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value;
-      this.activeDiveId = val || null;
+      if (val.startsWith('exam:')) {
+        this.activeExamGoalId = val.slice(5);
+        this.activeDiveId = null;
+      } else if (val.startsWith('dive:')) {
+        this.activeDiveId = val.slice(5);
+        this.activeExamGoalId = null;
+      } else {
+        this.activeDiveId = null;
+        this.activeExamGoalId = null;
+      }
       this.view = 'flow';
       this.revealed = false;
+      void this.render();
+    });
+
+    header.querySelector('#mf-btn-exams')!.addEventListener('click', () => {
+      this.view = this.view === 'exams' ? 'flow' : 'exams';
       void this.render();
     });
 
@@ -434,9 +475,41 @@ export class FlowWorkspaceController {
     const scroll = document.createElement('div');
     scroll.className = 'mf-stage-scroll';
     const inner = document.createElement('div');
-    inner.className = this.view === 'queue' || this.view === 'tree' ? 'mf-container mf-container--wide' : 'mf-container';
+    inner.className =
+      this.view === 'queue' || this.view === 'tree' || this.view === 'exams'
+        ? 'mf-container mf-container--wide'
+        : 'mf-container';
     scroll.appendChild(inner);
     stage.appendChild(scroll);
+
+    if (this.view === 'exams') {
+      renderExamGoalPanel({
+        container: inner,
+        repo: this.repo,
+        onEnterExamSprint: (goalId) => {
+          this.activeExamGoalId = goalId;
+          this.activeDiveId = null;
+          this.queueFilter = 'normal';
+          this.selectedBlockId = null;
+          this.view = 'flow';
+          this.revealed = false;
+          void this.render();
+        },
+        onFocusBlock: (blockId) => {
+          this.selectedBlockId = blockId;
+          this.queueFilter = 'normal';
+          this.view = 'flow';
+          this.revealed = false;
+          void this.render();
+        },
+        onOpenBlockInSiYuan: (id) => this.callbacks.onOpenBlock(id),
+        onMutated: () => {
+          this.callbacks.onStateChanged();
+          void this.render();
+        },
+      });
+      return;
+    }
 
     if (this.view === 'queue') {
       renderScheduleBoardPanel({
@@ -526,8 +599,23 @@ export class FlowWorkspaceController {
     rail.className = `mf-queue-rail ${this.mobileRailOpen ? 'is-mobile-open' : ''}`;
     rail.innerHTML = `
       <div class="mf-queue-rail-head">
-        <span>推送顺序 (${activeQueue.length})</span>
-        <button id="mf-rail-all" class="mf-btn" style="padding:3px 8px;font-size:12px;" type="button">排程/负荷 (${overview.upcoming.length})</button>
+        <span>推送 (${activeQueue.length} · ~${flow.estimatedMinutes}m)</span>
+        <button id="mf-rail-all" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">排程 (${overview.upcoming.length})</button>
+      </div>
+      <div style="padding:6px 8px;border-bottom:1px solid var(--b3-border-color);display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;">
+        <span style="color:var(--b3-theme-on-surface);">⏱ 限时</span>
+        <select id="mf-rail-time-cap" class="mf-select" style="flex:1;padding:2px 6px;font-size:11px;" title="时间不够时自动截取高优核心子集">
+          <option value="" ${this.sessionTimeBudgetMinutes === null ? 'selected' : ''}>全部预算</option>
+          <option value="15" ${this.sessionTimeBudgetMinutes === 15 ? 'selected' : ''}>今天 15 分钟</option>
+          <option value="30" ${this.sessionTimeBudgetMinutes === 30 ? 'selected' : ''}>今天 30 分钟</option>
+          <option value="45" ${this.sessionTimeBudgetMinutes === 45 ? 'selected' : ''}>今天 45 分钟</option>
+          <option value="60" ${this.sessionTimeBudgetMinutes === 60 ? 'selected' : ''}>今天 60 分钟</option>
+        </select>
+        ${
+          flow.trimmedByTimeCount > 0
+            ? `<button id="mf-rail-defer-trim" class="mf-btn" style="padding:2px 6px;font-size:11px;" type="button" title="把超出时间上限的 ${flow.trimmedByTimeCount} 项低紧迫内容顺延到未来空闲日">顺延余${flow.trimmedByTimeCount}项</button>`
+            : ''
+        }
       </div>
       <div class="mf-rail-tabs">
         <button class="mf-rail-tab ${this.queueFilter === 'normal' ? 'is-active' : ''}" data-qfilter="normal" type="button">今日 (${flow.queue.length})</button>
@@ -539,6 +627,19 @@ export class FlowWorkspaceController {
     rail.querySelector('#mf-rail-all')!.addEventListener('click', () => {
       this.view = 'queue';
       void this.render();
+    });
+    (rail.querySelector('#mf-rail-time-cap') as HTMLSelectElement).addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      this.sessionTimeBudgetMinutes = val ? Number(val) : null;
+      this.selectedBlockId = null;
+      void this.render();
+    });
+    rail.querySelector('#mf-rail-defer-trim')?.addEventListener('click', async () => {
+      const mins = this.sessionTimeBudgetMinutes ?? this.repo.state.rules.dailyTimeBudgetMinutes ?? 30;
+      const res = await this.repo.applySmartTimeTriage(mins);
+      showMessage(res.summary, 5000);
+      this.callbacks.onStateChanged();
+      await this.render();
     });
     rail.querySelectorAll<HTMLButtonElement>('[data-qfilter]').forEach((tab) => {
       tab.addEventListener('click', () => {
@@ -583,6 +684,7 @@ export class FlowWorkspaceController {
           <div class="mf-q-sub">
             <span>${streamTag}</span>
             <span style="${entry.isAbsolutePriority ? 'color:var(--mf-danger);font-weight:700;' : ''}">${reasonTag}</span>
+            ${entry.examTag ? `<span style="color:var(--mf-accent-ink);font-weight:700;">🎯${escapeHtml(entry.examTag.goalName.slice(0, 8))}·${entry.examTag.daysLeft}d</span>` : ''}
             ${entry.isLeech ? '<span style="color:var(--mf-danger);font-weight:700;">顽固</span>' : ''}
             ${progressTag}
             ${entry.node.reps > 0 ? `<span>第${entry.node.reps + 1}次</span>` : '<span>新</span>'}
@@ -652,6 +754,12 @@ export class FlowWorkspaceController {
     leftMeta.appendChild(streamBadge);
 
     const metrics = inspectElementMetrics(node, Date.now(), this.repo.state.rules);
+    if (head.examTag) {
+      const exEl = document.createElement('span');
+      exEl.className = 'mf-badge';
+      exEl.textContent = `🎯 考试重点：${head.examTag.goalName}（剩 ${head.examTag.daysLeft} 天）`;
+      leftMeta.appendChild(exEl);
+    }
     if (head.isAbsolutePriority) {
       const p0 = document.createElement('span');
       p0.className = 'mf-badge mf-badge--abs';
@@ -1368,52 +1476,81 @@ export class FlowWorkspaceController {
   }
 
   private openPostponeDialog(): void {
-    const plan = this.repo.previewGentlePostpone();
+    let selectedMinutes = this.sessionTimeBudgetMinutes ?? this.repo.state.rules.dailyTimeBudgetMinutes ?? 30;
     const canUndo = Boolean(this.repo.state.lastPostponeUndo);
+
     const dialog = new Dialog({
-      title: '防崩盘温柔顺延（Gentle Postpone）',
-      content: `<div style="padding:16px;display:flex;flex-direction:column;gap:12px;">
-        <p style="margin:0;">
-          将自动保护 <strong>${plan.protectedCount}</strong> 条高优先级（P0~P2）与短期学习步节点；
-          平滑顺延 <strong>${plan.changes.length}</strong> 条低优先级逾期积压项（不改写 FSRS 基础记忆模型）。
+      title: '⚖ 智能时间封顶与价值顺延（不求全员复习，死保高优与考试）',
+      content: `<div id="mf-pp-root" style="padding:16px;display:flex;flex-direction:column;gap:12px;"></div>`,
+      width: '580px',
+    });
+
+    const root = dialog.element.querySelector('#mf-pp-root') as HTMLDivElement;
+
+    const renderModal = () => {
+      const plan = this.repo.previewSmartTimeTriage(selectedMinutes);
+      root.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;">
+          <strong>今天我最多能抽出：</strong>
+          ${[15, 20, 30, 45, 60, 90]
+            .map(
+              (m) =>
+                `<button class="mf-btn ${m === selectedMinutes ? 'mf-btn--primary' : ''}" data-pp-min="${m}" style="padding:4px 10px;font-size:12px;" type="button">${m} 分钟</button>`,
+            )
+            .join('')}
+        </div>
+        <p style="margin:0;font-size:13px;line-height:1.6;">
+          ${escapeHtml(plan.summary)}
         </p>
+        <div style="font-size:12px;color:var(--b3-theme-on-surface);">
+          排序原则：① 短期学习步 & 活跃考试目标最优先 → ② 高优先级 P0~P2 → ③ 低稳定度高遗忘风险卡优先于成熟老卡（高稳定老卡晚 1~2 天几乎不掉留存）→ ④ 溢出项平滑填入未来负荷最低的空闲天，绝不堆爆明天。
+        </div>
         <div style="max-height:200px;overflow-y:auto;font-size:12px;border:1px solid var(--b3-border-color);border-radius:8px;padding:8px;">
           ${
-            plan.changes.length === 0
-              ? '当前无低优先级积压项需要顺延。'
-              : plan.changes
-                  .slice(0, 20)
-                  .map((c) => `<div>P${c.priority} · ${escapeHtml(c.title)} → 顺延 +${c.shiftDays} 天</div>`)
+            plan.deferredChanges.length === 0
+              ? '今日内容完全在你的可用时间预算内，无需顺延！'
+              : plan.deferredChanges
+                  .slice(0, 30)
+                  .map((c) => `<div style="padding:2px 0;">P${c.priority} · ${escapeHtml(c.title)} → 谷值顺延 <strong>+${c.shiftDays} 天</strong></div>`)
                   .join('')
           }
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
           <div>
-            ${canUndo ? '<button id="mf-pp-undo" class="mf-btn" type="button">撤销上次顺延</button>' : ''}
+            ${canUndo ? '<button id="mf-pp-undo" class="mf-btn mf-btn--danger" type="button">撤销上次顺延</button>' : ''}
           </div>
           <div style="display:flex;gap:8px;">
             <button id="mf-pp-cancel" class="mf-btn" type="button">关闭</button>
-            <button id="mf-pp-apply" class="mf-btn mf-btn--primary" type="button" ${plan.changes.length === 0 ? 'disabled' : ''}>应用顺延</button>
+            <button id="mf-pp-apply" class="mf-btn mf-btn--primary" type="button" ${plan.deferredChanges.length === 0 ? 'disabled' : ''}>应用智能控量顺延 (${plan.deferredChanges.length})</button>
           </div>
         </div>
-      </div>`,
-      width: '540px',
-    });
+      `;
 
-    dialog.element.querySelector('#mf-pp-cancel')!.addEventListener('click', () => dialog.destroy());
-    dialog.element.querySelector('#mf-pp-apply')!.addEventListener('click', async () => {
-      const res = await this.repo.applyGentlePostpone();
-      showMessage(`已温柔顺延 ${res.appliedCount} 条低优先级积压项（可随时撤销）`);
-      dialog.destroy();
-      this.callbacks.onStateChanged();
-      await this.render();
-    });
-    dialog.element.querySelector('#mf-pp-undo')?.addEventListener('click', async () => {
-      const restored = await this.repo.undoLastPostpone();
-      showMessage(`已撤销顺延，恢复 ${restored} 条节点到期日`);
-      dialog.destroy();
-      this.callbacks.onStateChanged();
-      await this.render();
-    });
+      root.querySelectorAll<HTMLButtonElement>('[data-pp-min]').forEach((b) => {
+        b.addEventListener('click', () => {
+          selectedMinutes = Number(b.dataset.ppMin);
+          renderModal();
+        });
+      });
+
+      root.querySelector('#mf-pp-cancel')!.addEventListener('click', () => dialog.destroy());
+      root.querySelector('#mf-pp-apply')!.addEventListener('click', async () => {
+        await this.repo.updateRules({ dailyTimeBudgetMinutes: selectedMinutes });
+        const res = await this.repo.applySmartTimeTriage(selectedMinutes);
+        showMessage(res.summary, 5000);
+        dialog.destroy();
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+      root.querySelector('#mf-pp-undo')?.addEventListener('click', async () => {
+        const restored = await this.repo.undoLastPostpone();
+        showMessage(`已无损撤销顺延，恢复 ${restored} 条节点到期日`);
+        dialog.destroy();
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+    };
+
+    renderModal();
   }
 }

@@ -159,6 +159,10 @@ export function renderScheduleBoardPanel(options: {
           <input id="mf-r-leech" class="mf-input" type="number" min="2" max="15" value="${rules.leechLapseThreshold ?? 4}" />
         </label>
         <label class="mf-rule-field">
+          <span>每日可用学习时间上限（分钟）</span>
+          <input id="mf-r-time-budget" class="mf-input" type="number" min="10" max="360" value="${rules.dailyTimeBudgetMinutes ?? 45}" />
+        </label>
+        <label class="mf-rule-field">
           <span>学习日切分时刻 (小时)</span>
           <input id="mf-r-cutoff" class="mf-input" type="number" min="0" max="8" value="${rules.cutoffHour}" />
         </label>
@@ -217,6 +221,7 @@ export function renderScheduleBoardPanel(options: {
         Math.min(0.97, Number((drawer.querySelector('#mf-r-ret') as HTMLInputElement).value) || 0.9),
       );
       const leechLapseThreshold = Math.max(2, Number((drawer.querySelector('#mf-r-leech') as HTMLInputElement).value) || 4);
+      const dailyTimeBudgetMinutes = Math.max(10, Number((drawer.querySelector('#mf-r-time-budget') as HTMLInputElement).value) || 45);
       const cutoffHour = Math.max(0, Math.min(8, Number((drawer.querySelector('#mf-r-cutoff') as HTMLInputElement).value) || 4));
 
       await repo.updateRules({
@@ -225,6 +230,7 @@ export function renderScheduleBoardPanel(options: {
         queueMixRatio: { reading: mixR, fsrs: mixF },
         readingIntervalGrowthFactorRange: { min: gMin, max: gMax },
         fsrsRequestRetention,
+        dailyTimeBudgetMinutes,
         leechLapseThreshold,
         cutoffHour,
       });

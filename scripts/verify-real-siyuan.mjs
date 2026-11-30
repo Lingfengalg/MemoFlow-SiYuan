@@ -535,13 +535,57 @@ try {
   assert.equal(ankiImport.importedIds.length, 2);
   assert.ok(ankiImport.diveId, 'Anki import must create deck Dive');
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.5.0 SPLIT/INLINE-PDF-CROP/ANKI/FSRS-OPT) PASSED!', {
+  // 10. v0.6.0 Exam Goal Deadline Planner, Timed Mock Exam & Smart Time-Budget Triage on real SiYuan:
+  const examGoal = await repo.createExamGoal({
+    name: '高数与算法期中考试',
+    description: 'SVD + 动规 + Anki 核心卡',
+    examDateMs: Date.now() + 7 * 86_400_000,
+    sourceIds: [docId, ankiImport.deckDocId],
+    targetPriority: 1,
+    targetRetention: 0.94,
+    dailyMinutesBudget: 30,
+    bufferDaysBeforeExam: 2,
+    applyDeadlineScheduleNow: true,
+  });
+  const examReports = repo.getExamGoalReports();
+  assert.equal(examReports.length, 1);
+  assert.ok(examReports[0].totalNodes >= 3, `Expected >=3 exam syllabus nodes, got ${examReports[0].totalNodes}`);
+
+  const mockQuestions = repo.selectExamMockQuestions(examGoal.id, { questionCount: 3, includeReadingPrompts: true });
+  assert.ok(mockQuestions.length >= 2, 'Mock exam must select syllabus questions');
+  const mockSess = await repo.recordMockExamSession(examGoal.id, {
+    startedAt: Date.now() - 120_000,
+    finishedAt: Date.now(),
+    durationLimitSec: 900,
+    answers: mockQuestions.map((q, idx) => ({
+      blockId: q.blockId,
+      title: q.title,
+      rating: idx === 0 ? 1 : 3,
+      spentSec: 30,
+    })),
+    syncToFsrs: true,
+  });
+  assert.equal(mockSess.totalQuestions, mockQuestions.length);
+  assert.equal(mockSess.weakBlockIds.length, 1);
+
+  const triageApplied = await repo.applySmartTimeTriage(5);
+  assert.ok(triageApplied.selectedBlockIds.length >= 1, 'Smart triage must select high-value core subset');
+  if (triageApplied.deferredChanges.length > 0) {
+    const undoneTriage = await repo.undoLastPostpone();
+    assert.equal(undoneTriage, triageApplied.deferredChanges.length, 'Smart time triage rollover must be 1-click undoable');
+  }
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.6.0 EXAM-GOAL/MOCK-TEST/SMART-TRIAGE) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,
     splitChapterPdfsVerified: Object.keys(sectionPdfAssetPaths).length,
     markdownSplitSubdocs: splitRes.createdDocIds.length,
     ankiCardsImported: ankiImport.importedIds.length,
+    examGoalNodes: examReports[0].totalNodes,
+    mockExamScorePct: mockSess.scorePct,
+    triageSelected: triageApplied.selectedBlockIds.length,
+    triageDeferred: triageApplied.deferredChanges.length,
     pdfCropImageUploaded: uploadedImg,
     autoEnrolled: sweep.autoEnrolledIds.length,
     autoPostponedAndUndone: sweep.autoPostponedCount,

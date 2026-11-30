@@ -173,7 +173,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
           onStateChanged: () => void this.refreshAllViews(),
         });
         this.flowControllers.add(ctrl);
-        const initData = (custom.data ?? {}) as { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation' };
+        const initData = (custom.data ?? {}) as { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'exams' | 'drafts' | 'dives' | 'automation' };
         void ctrl.mount(initData);
         custom.destroy = () => {
           ctrl.destroy();
@@ -316,7 +316,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     });
   }
 
-  private openFlowWorkspace(opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'drafts' | 'dives' | 'automation' }): void {
+  private openFlowWorkspace(opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'exams' | 'drafts' | 'dives' | 'automation' }): void {
     if (this.isMobile) {
       // SiYuan mobile does not support custom tabs; render full-screen responsive Dialog!
       const dialog = new Dialog({

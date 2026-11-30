@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  buildActiveExamPriorityBoosts,
+  buildExamDeadlineSchedulePlan,
   buildGentlePostponePlan,
   buildHeatmapSummary,
   buildKnowledgeTree,
@@ -15,9 +17,11 @@ import {
   cleanExtractedPdfText,
   composeUnifiedFlowQueue,
   computeRetentionAnalytics,
+  computeSmartTriagePlan,
   computeStudyDayKey,
   createInitialFsrsSnapshot,
   disperseMaterialsHierarchically,
+  evaluateExamGoalProgress,
   extractTextClozeGroups,
   getFormulaClozeGroups,
   getImageClozePresentation,
@@ -36,8 +40,10 @@ import {
   replayFsrsTimeline,
   resolveInheritedPriority,
   scheduleReadingAdvance,
+  selectMockExamQuestions,
   splitMarkdownIntoSections,
   tokenizeLatexForCloze,
+  type ExamGoal,
   type IrNodeRecord,
   type ReviewLogEntry,
 } from '../index.js';
@@ -616,4 +622,142 @@ test('v0.5.0 Zero-Dependency EPUB Chapter Parser and Pure-TS Real SQLite Anki .a
   assert.equal(txtCards[0]!.clozeKind, 'qa');
   assert.match(txtCards[0]!.frontMd, /\*\*Dijkstra\*\*/);
   assert.equal(txtCards[1]!.clozeKind, 'text');
+});
+
+test('v0.6.0 Smart Time-Budget Triage, Exam Goal Deadline Planner, Exam-Day R(t) & Mock Exam Selector', () => {
+  const now = Date.UTC(2026, 10, 20, 9, 0, 0);
+  const DAY = 86_400_000;
+
+  const examGoal: ExamGoal = {
+    id: 'exam_408',
+    name: '408 期末考',
+    description: '数据结构核心冲刺',
+    examDateMs: now + 7 * DAY,
+    targetPriority: 1,
+    targetRetention: 0.94,
+    sourceIds: ['nb_exam'],
+    dailyMinutesBudget: 30,
+    bufferDaysBeforeExam: 2,
+    createdAt: now,
+    updatedAt: now,
+    mockSessions: [],
+  };
+
+  const nodes: IrNodeRecord[] = [
+    // Exam syllabus items (1 reading + 1 fragile card + 1 card currently scheduled AFTER exam!)
+    makeNode({
+      blockId: 'ex_read_1',
+      notebookId: 'nb_exam',
+      pathNodeIds: ['nb_exam', 'doc_ex', 'ex_read_1'],
+      kind: 'topic',
+      effectivePriority: 5,
+      dueAt: now - DAY,
+    }),
+    makeNode({
+      blockId: 'ex_card_fragile',
+      notebookId: 'nb_exam',
+      pathNodeIds: ['nb_exam', 'doc_ex', 'ex_card_fragile'],
+      kind: 'item',
+      effectivePriority: 4,
+      dueAt: now - DAY,
+      reps: 2,
+      fsrs: {
+        ...createInitialFsrsSnapshot(now - 5 * DAY),
+        reps: 2,
+        state: 2,
+        stability: 3.0,
+        difficulty: 6.5,
+        last_review: new Date(now - 4 * DAY).toISOString(),
+      },
+    }),
+    makeNode({
+      blockId: 'ex_card_post_exam',
+      notebookId: 'nb_exam',
+      pathNodeIds: ['nb_exam', 'doc_ex', 'ex_card_post_exam'],
+      kind: 'item',
+      effectivePriority: 5,
+      dueAt: now + 20 * DAY, // scheduled AFTER exam!
+      reps: 1,
+      fsrs: {
+        ...createInitialFsrsSnapshot(now - 2 * DAY),
+        reps: 1,
+        state: 2,
+        stability: 2.5,
+        difficulty: 5.0,
+        last_review: new Date(now - 1 * DAY).toISOString(),
+      },
+    }),
+  ];
+
+  // Add 15 casual non-exam low-priority readings/mature cards so 10-minute budget overflows
+  for (let i = 0; i < 15; i++) {
+    nodes.push(
+      makeNode({
+        blockId: `casual_${i}`,
+        notebookId: 'nb_casual',
+        pathNodeIds: ['nb_casual', `doc_c_${i}`, `casual_${i}`],
+        kind: i % 2 === 0 ? 'topic' : 'item',
+        effectivePriority: 6,
+        dueAt: now - DAY,
+        reps: 5,
+        fsrs:
+          i % 2 === 1
+            ? {
+                ...createInitialFsrsSnapshot(now - 100 * DAY),
+                reps: 5,
+                state: 2,
+                stability: 90,
+                difficulty: 4.0,
+                last_review: new Date(now - 80 * DAY).toISOString(),
+              }
+            : null,
+      }),
+    );
+  }
+
+  // 1. Smart Time-Budget Triage (10-minute tight day!)
+  const triage = computeSmartTriagePlan(nodes, now, {
+    budgetMinutes: 10,
+    examGoals: [examGoal],
+    spanDays: 7,
+  });
+  assert.ok(triage.selectedBlockIds.includes('ex_read_1'), 'Exam reading must stay in tight 10m budget');
+  assert.ok(triage.selectedBlockIds.includes('ex_card_fragile'), 'Exam fragile card must stay in tight 10m budget');
+  assert.ok(triage.deferredChanges.length >= 5, 'Excess casual items must smoothly roll over');
+  assert.equal(
+    triage.deferredChanges.some((c) => c.blockId === 'ex_card_fragile'),
+    false,
+    'Exam item must NOT be deferred before casual items',
+  );
+  // Overflow should spread across multiple future days, not dump all onto day +1
+  const uniqueDays = new Set(triage.deferredChanges.map((c) => c.shiftDays));
+  assert.ok(uniqueDays.size >= 2, 'Deferred overflow must spread across multiple light future days');
+
+  // 2. Exam Goal Progress & Exam-Day Retrievability
+  const progress = evaluateExamGoalProgress(examGoal, nodes, [], now);
+  assert.equal(progress.totalNodes, 3);
+  assert.equal(progress.scheduledAfterExamCount, 1);
+  assert.ok(progress.predictedExamDayRetention !== null && progress.predictedExamDayRetention > 0 && progress.predictedExamDayRetention < 1);
+
+  // 3. Backward Deadline Scheduler pulls post-exam card strictly before exam - bufferDays & elevates priority
+  const deadlinePlan = buildExamDeadlineSchedulePlan(examGoal, nodes, [], now);
+  assert.equal(deadlinePlan.pulledForwardCount, 1);
+  const pulled = deadlinePlan.updates.find((u) => u.blockId === 'ex_card_post_exam');
+  assert.ok(pulled && pulled.newDueAt <= now + 5 * DAY && pulled.newPriority === 1);
+
+  // 4. Queue Exam Boost + Time-Budget Cap
+  const boosts = buildActiveExamPriorityBoosts([examGoal], nodes, [], now);
+  const cappedQ = composeUnifiedFlowQueue({
+    nodes,
+    nowMs: now,
+    examPriorityBoosts: boosts,
+    timeBudgetMinutes: 5,
+  });
+  assert.ok(cappedQ.trimmedByTimeCount > 0, '5m session cap must trim overflow items');
+  assert.ok(cappedQ.queue.some((e) => e.examTag?.goalId === 'exam_408'), 'Exam boosted items must appear in top slice');
+
+  // 5. Mock Exam Question Selection prioritizes weakest on exam day
+  const mockQs = selectMockExamQuestions(examGoal, nodes, [], now, { questionCount: 2 });
+  assert.equal(mockQs.length, 2);
+  assert.ok(mockQs.every((q) => q.notebookId === 'nb_exam'));
 });

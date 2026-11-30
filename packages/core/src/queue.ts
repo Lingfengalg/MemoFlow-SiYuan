@@ -9,10 +9,27 @@ import { isBranchInactive } from './reading.js';
 import {
   DEFAULT_UNIFIED_FLOW_RULES,
   type IrNodeRecord,
+  type PushQueuePriority,
   type PushQueueStream,
   type ReviewSessionMode,
   type UnifiedFlowRules,
 } from './types.js';
+
+function estimateItemSec(node: Pick<IrNodeRecord, 'kind' | 'frontMd'>): number {
+  if (node.kind === 'item') return 25;
+  if (node.kind === 'exercise') return 90;
+  const chars = node.frontMd?.length ?? (node.kind === 'excerpt' ? 200 : 600);
+  return node.kind === 'excerpt'
+    ? Math.max(45, Math.min(240, Math.round(chars / 8)))
+    : Math.max(90, Math.min(360, Math.round(chars / 8)));
+}
+
+export interface ExamPriorityBoostInfo {
+  priority: PushQueuePriority;
+  goalId: string;
+  goalName: string;
+  daysLeft: number;
+}
 
 export interface ComposeUnifiedQueueInput {
   nodes: ReadonlyArray<IrNodeRecord>;
@@ -25,6 +42,10 @@ export interface ComposeUnifiedQueueInput {
   diveSourceIds?: ReadonlySet<string> | null;
   /** Optional root block/doc IDs whose entire subtrees are marked inactive */
   inactiveRootIds?: ReadonlySet<string>;
+  /** Optional active Exam Goal priority boosts */
+  examPriorityBoosts?: ReadonlyMap<string, ExamPriorityBoostInfo>;
+  /** Optional session time cap in minutes (e.g. "I only have 20 min today") */
+  timeBudgetMinutes?: number | null;
 }
 
 export interface UnifiedQueueEntry {
@@ -35,6 +56,8 @@ export interface UnifiedQueueEntry {
   isLeech: boolean;
   overduePressure: number;
   effectiveDueAt: number;
+  estimatedSec: number;
+  examTag?: ExamPriorityBoostInfo;
   node: IrNodeRecord;
 }
 
@@ -42,6 +65,8 @@ export interface ComposedUnifiedQueue {
   mode: ReviewSessionMode;
   isDiveScoped: boolean;
   queue: UnifiedQueueEntry[];
+  estimatedMinutes: number;
+  trimmedByTimeCount: number;
   waitingShortTermCount: number;
   nextShortTermDueAt: number | null;
   stats: {
@@ -109,10 +134,12 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
   let nextShortTermDueAt: number | null = null;
 
   type Wrapped = DispersionCandidate & {
+    priority: PushQueuePriority;
     node: IrNodeRecord;
     stream: PushQueueStream;
     isShortTerm: boolean;
     effectiveDueAt: number;
+    examTag?: ExamPriorityBoostInfo;
   };
 
   const readingDueRaw: Wrapped[] = [];
@@ -148,16 +175,22 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
       continue;
     }
 
+    const examTag = input.examPriorityBoosts?.get(node.blockId);
+    const boostedPriority = (
+      examTag ? Math.min(node.effectivePriority, examTag.priority) : node.effectivePriority
+    ) as PushQueuePriority;
+
     const wrapped: Wrapped = {
       id: node.blockId,
       dueAt: effDue,
       effectiveDueAt: effDue,
       intervalMs: node.intervalMs,
-      priority: node.effectivePriority,
+      priority: boostedPriority,
       pathNodeIds: node.pathNodeIds,
       node,
       stream,
       isShortTerm: shortTerm,
+      examTag,
     };
 
     if (shortTerm) {
@@ -190,14 +223,14 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
     : Math.max(0, rules.dailyFsrsBudget - (input.processedFsrsToday ?? 0));
 
   // Absolute priority (0) and due short-term learning steps always bypass daily caps
-  const absReading = readingDispersed.filter((x) => isAbsolutePriority(x.node.effectivePriority));
+  const absReading = readingDispersed.filter((x) => isAbsolutePriority(x.priority));
   const regReading = readingDispersed
-    .filter((x) => !isAbsolutePriority(x.node.effectivePriority))
+    .filter((x) => !isAbsolutePriority(x.priority))
     .slice(0, readingBudgetLeft);
 
-  const absFsrs = fsrsDispersed.filter((x) => isAbsolutePriority(x.node.effectivePriority));
+  const absFsrs = fsrsDispersed.filter((x) => isAbsolutePriority(x.priority));
   const regFsrs = fsrsDispersed
-    .filter((x) => !isAbsolutePriority(x.node.effectivePriority))
+    .filter((x) => !isAbsolutePriority(x.priority))
     .slice(0, fsrsBudgetLeft);
 
   const toEntry = (w: Wrapped): UnifiedQueueEntry => {
@@ -206,11 +239,13 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
     return {
       blockId: w.node.blockId,
       stream: w.stream,
-      isAbsolutePriority: isAbsolutePriority(w.node.effectivePriority),
+      isAbsolutePriority: isAbsolutePriority(w.priority),
       isShortTermStep: w.isShortTerm,
       isLeech: isLeechNode(w.node, rules.leechLapseThreshold),
       overduePressure: Number(pressure.toFixed(3)),
       effectiveDueAt: w.effectiveDueAt,
+      estimatedSec: estimateItemSec(w.node),
+      ...(w.examTag ? { examTag: w.examTag } : {}),
       node: w.node,
     };
   };
@@ -255,6 +290,28 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
     }
   }
 
+  // Apply optional session time-budget cap (e.g. "I only have 20 min today")
+  let finalQueue = queue;
+  let trimmedByTimeCount = 0;
+  const budgetMin = input.timeBudgetMinutes;
+  if (typeof budgetMin === 'number' && Number.isFinite(budgetMin) && budgetMin > 0) {
+    const limitSec = budgetMin * 60;
+    const kept: UnifiedQueueEntry[] = [];
+    let usedSec = 0;
+    for (const entry of queue) {
+      if (entry.isShortTermStep || kept.length === 0 || usedSec + entry.estimatedSec <= limitSec) {
+        kept.push(entry);
+        usedSec += entry.estimatedSec;
+      } else {
+        trimmedByTimeCount += 1;
+      }
+    }
+    finalQueue = kept;
+  }
+
+  const totalSec = finalQueue.reduce((s, e) => s + e.estimatedSec, 0);
+  const estimatedMinutes = finalQueue.length > 0 ? Math.max(1, Math.round(totalSec / 60)) : 0;
+
   const leechCount = input.nodes.filter(
     (n) =>
       n.lifecycle === 'active' &&
@@ -266,7 +323,9 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
   return {
     mode,
     isDiveScoped: Boolean(diveScope),
-    queue,
+    queue: finalQueue,
+    estimatedMinutes,
+    trimmedByTimeCount,
     waitingShortTermCount,
     nextShortTermDueAt,
     stats: {
