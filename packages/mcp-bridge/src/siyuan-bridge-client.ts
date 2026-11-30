@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import {
   buildHeatmapSummary,
   composeUnifiedFlowQueue,
@@ -36,6 +38,7 @@ interface PersistedStateShape {
 export interface SiYuanBridgeOptions {
   baseUrl?: string;
   token?: string;
+  dataDir?: string;
 }
 
 function guessImageMime(assetPath: string): string {
@@ -47,12 +50,71 @@ function guessImageMime(assetPath: string): string {
 }
 
 export class SiYuanMcpBridgeClient {
-  public readonly baseUrl: string;
-  private readonly token: string;
+  public baseUrl: string;
+  private token: string;
+  private readonly configFilePath: string | null;
 
   constructor(options: SiYuanBridgeOptions = {}) {
-    this.baseUrl = (options.baseUrl ?? process.env.SIYUAN_API_URL ?? 'http://127.0.0.1:6806').replace(/\/+$/, '');
-    this.token = options.token ?? process.env.SIYUAN_API_TOKEN ?? '';
+    this.configFilePath = options.dataDir ? join(options.dataDir, 'connection.json') : null;
+    const saved = this.loadSavedConfig();
+    this.baseUrl = (options.baseUrl ?? process.env.SIYUAN_API_URL ?? saved?.apiUrl ?? 'http://127.0.0.1:6806').replace(/\/+$/, '');
+    this.token = options.token ?? process.env.SIYUAN_API_TOKEN ?? saved?.apiToken ?? '';
+  }
+
+  private loadSavedConfig(): { apiUrl?: string; apiToken?: string } | null {
+    if (!this.configFilePath || !existsSync(this.configFilePath)) return null;
+    try {
+      return JSON.parse(readFileSync(this.configFilePath, 'utf8')) as { apiUrl?: string; apiToken?: string };
+    } catch {
+      return null;
+    }
+  }
+
+  public async configureConnection(apiUrl: string, apiToken: string): Promise<{ ok: true; apiUrl: string; version: string }> {
+    const cleanUrl = apiUrl.trim().replace(/\/+$/, '');
+    const cleanToken = apiToken.trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      throw new Error('apiUrl 必须以 http:// 或 https:// 开头，例如 http://127.0.0.1:6806');
+    }
+    const resp = await fetch(`${cleanUrl}/api/system/version`, {
+      method: 'POST',
+      headers: {
+        ...(cleanToken ? { Authorization: `Token ${cleanToken}` } : {}),
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+    if (!resp.ok) {
+      throw new Error(`无法连接到思源 ${cleanUrl} (HTTP ${resp.status})，请检查思源是否已运行、端口与 Token 是否正确`);
+    }
+    const json = (await resp.json()) as { code: number; msg: string; data: string };
+    if (json.code !== 0) {
+      throw new Error(`思源接口鉴权失败 (${json.code}): ${json.msg}`);
+    }
+    // Also verify authenticated endpoint (/api/notebook/lsNotebooks)
+    const nbResp = await fetch(`${cleanUrl}/api/notebook/lsNotebooks`, {
+      method: 'POST',
+      headers: {
+        ...(cleanToken ? { Authorization: `Token ${cleanToken}` } : {}),
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+    if (nbResp.status === 401) {
+      throw new Error('API Token 校验失败（HTTP 401），请从思源「设置 → 关于 → API token」重新复制。');
+    }
+
+    this.baseUrl = cleanUrl;
+    this.token = cleanToken;
+    if (this.configFilePath) {
+      mkdirSync(dirname(this.configFilePath), { recursive: true });
+      writeFileSync(
+        this.configFilePath,
+        JSON.stringify({ apiUrl: cleanUrl, apiToken: cleanToken, updatedAt: Date.now() }, null, 2),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+    }
+    return { ok: true, apiUrl: cleanUrl, version: String(json.data ?? 'unknown') };
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {

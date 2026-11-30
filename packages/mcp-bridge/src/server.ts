@@ -6,9 +6,35 @@ import { SiYuanMcpBridgeClient, type SiYuanBridgeOptions } from './siyuan-bridge
 export function createMemoFlowSiYuanMcpServer(options: SiYuanBridgeOptions = {}) {
   const client = new SiYuanMcpBridgeClient(options);
   const server = new McpServer({
-    name: 'memoflow-siyuan-companion',
-    version: '0.1.0',
+    name: 'memoflow-siyuan',
+    version: '0.2.0',
   });
+
+  server.tool(
+    'configure_siyuan_connection',
+    'Connect and verify Antigravity to the user\'s local or remote SiYuan Note kernel (saves connection URL and API Token locally and verifies connectivity immediately).',
+    {
+      apiUrl: z
+        .string()
+        .default('http://127.0.0.1:6806')
+        .describe('SiYuan Note Kernel URL, e.g. http://127.0.0.1:6806 (local or SSH tunnel) or https://your-siyuan-domain'),
+      apiToken: z
+        .string()
+        .min(1)
+        .describe('SiYuan API Token copied from SiYuan Settings -> About -> API token'),
+    },
+    async ({ apiUrl, apiToken }) => {
+      const res = await client.configureConnection(apiUrl, apiToken);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `已成功连接到思源笔记 v${res.version}（${res.apiUrl}）！后续可直接调用 get_reading_anchor 免截图伴读，或调用 propose_draft_cards 推送待审闪卡。`,
+          },
+        ],
+      };
+    },
+  );
 
   server.tool(
     'get_reading_anchor',

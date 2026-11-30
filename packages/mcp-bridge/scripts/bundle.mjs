@@ -9,6 +9,7 @@ const outDir = join(pkgRoot, 'dist-plugin');
 
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(join(outDir, 'skills/memoflow-siyuan-companion'), { recursive: true });
+mkdirSync(join(outDir, 'assets'), { recursive: true });
 
 await esbuild.build({
   entryPoints: [join(pkgRoot, 'src/cli.ts')],
@@ -22,19 +23,41 @@ await esbuild.build({
   },
 });
 
+// Official Antigravity plugin.json (strict allowed top-level fields only)
 writeFileSync(
   join(outDir, 'plugin.json'),
   JSON.stringify(
     {
-      name: 'memoflow-siyuan-companion',
-      version: '0.1.0',
-      description: 'Antigravity AI companion MCP bridge for MemoFlow-SiYuan (zero-screenshot PDF/note reading anchor + draft flashcards).',
+      name: 'memoflow-siyuan',
+      displayName: 'MemoFlow 思源免截图伴读',
+      description: 'Connect Antigravity to SiYuan Note for zero-screenshot PDF/formula AI companion reading, knowledge search, and idempotent FSRS-6 draft flashcards.',
+      version: '0.2.0',
+      logo: 'assets/logo.svg',
+      repository: 'https://github.com/Lingfengalg/MemoFlow-SiYuan',
+      suggestedPrompts: [
+        '读取我思源笔记当前正在看的段落和公式截图，帮我讲透核心直觉',
+        '结合思源里的笔记，把刚才卡壳的定理提炼成 2 张原子闪卡送到待审草稿',
+        '查看我今天在思源里的渐进学习队列进度和洛谷打卡热力图',
+      ],
+    },
+    null,
+    2,
+  ),
+);
+
+// Official Antigravity mcp_config.json using ${PLUGIN_ROOT} and ${PLUGIN_DATA}
+writeFileSync(
+  join(outDir, 'mcp_config.json'),
+  JSON.stringify(
+    {
       mcpServers: {
-        memoflow_siyuan: {
+        'memoflow-siyuan': {
           command: 'node',
-          args: ['./mcp-server.mjs'],
-          env: {
-            SIYUAN_API_URL: 'http://127.0.0.1:6806',
+          args: ['${PLUGIN_ROOT}/mcp-server.mjs', '--data-dir=${PLUGIN_DATA}'],
+          tools: {
+            configure_siyuan_connection: { eager: true },
+            get_reading_anchor: { eager: true },
+            propose_draft_cards: { eager: true },
           },
         },
       },
@@ -42,6 +65,15 @@ writeFileSync(
     null,
     2,
   ),
+);
+
+writeFileSync(
+  join(outDir, 'assets/logo.svg'),
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="#1b7a43"/>
+  <path d="M36 90V38h13l15 26 15-26h13v52H80V60L67.5 81h-7L48 60v30H36z" fill="#f6f7f4"/>
+</svg>
+`,
 );
 
 cpSync(
