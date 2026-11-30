@@ -25,12 +25,13 @@ export interface FlowWorkspaceCallbacks {
   onStateChanged: () => void;
 }
 
-type WorkspaceView = 'flow' | 'drafts' | 'dives' | 'automation';
+type WorkspaceView = 'flow' | 'queue' | 'drafts' | 'dives' | 'automation';
 
 export class FlowWorkspaceController {
   private mode: ReviewSessionMode = 'recommended';
   private activeDiveId: string | null = null;
   private view: WorkspaceView = 'flow';
+  private selectedBlockId: string | null = null;
   private revealed = false;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
 
@@ -65,7 +66,9 @@ export class FlowWorkspaceController {
         return;
       }
       const flow = this.repo.getUnifiedFlow({ mode: this.mode, diveId: this.activeDiveId });
-      const head = flow.queue[0];
+      const head =
+        (this.selectedBlockId ? flow.queue.find((x) => x.blockId === this.selectedBlockId) : null) ??
+        flow.queue[0];
       if (!head) return;
 
       if (head.stream === 'fsrs') {
@@ -88,6 +91,7 @@ export class FlowWorkspaceController {
   private async handleAdvanceReading(blockId: string): Promise<void> {
     const updated = await this.repo.advanceReading(blockId);
     this.revealed = false;
+    if (this.selectedBlockId === blockId) this.selectedBlockId = null;
     showMessage(`已推进阅读，下次重逢：${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后`);
     this.callbacks.onStateChanged();
     await this.render();
@@ -96,6 +100,7 @@ export class FlowWorkspaceController {
   private async handleRate(blockId: string, rating: FsrsRatingValue): Promise<void> {
     await this.repo.rateFsrsNode(blockId, rating);
     this.revealed = false;
+    if (this.selectedBlockId === blockId) this.selectedBlockId = null;
     this.callbacks.onStateChanged();
     await this.render();
   }
@@ -131,6 +136,7 @@ export class FlowWorkspaceController {
             )
             .join('')}
         </select>
+        <button class="mf-btn ${this.view === 'queue' ? 'mf-btn--primary' : ''}" id="mf-btn-queue" type="button">队列与排程 (${flow.queue.length})</button>
         <button class="mf-btn mf-btn--primary" id="mf-btn-pdf-auto" type="button">大 PDF 自动拆章</button>
         <button class="mf-btn ${this.view === 'dives' ? 'mf-btn--primary' : ''}" id="mf-btn-dives" type="button">Dive 专题 (${dives.length})</button>
         <button class="mf-btn ${this.view === 'drafts' ? 'mf-btn--primary' : ''}" id="mf-btn-drafts" type="button">AI 待审草稿 (${pendingDrafts.length})</button>
@@ -154,6 +160,11 @@ export class FlowWorkspaceController {
       this.activeDiveId = val || null;
       this.view = 'flow';
       this.revealed = false;
+      void this.render();
+    });
+
+    header.querySelector('#mf-btn-queue')!.addEventListener('click', () => {
+      this.view = this.view === 'queue' ? 'flow' : 'queue';
       void this.render();
     });
 
@@ -189,12 +200,26 @@ export class FlowWorkspaceController {
 
     const stage = document.createElement('div');
     stage.className = 'mf-stage';
-    const inner = document.createElement('div');
-    inner.className = 'mf-container';
-    stage.appendChild(inner);
     root.appendChild(stage);
     this.container.appendChild(root);
 
+    if (this.view === 'flow') {
+      // Left persistent Queue Order sidebar + Right active study area
+      const rail = this.buildQueueOrderRail(flow);
+      stage.appendChild(rail);
+    }
+
+    const scroll = document.createElement('div');
+    scroll.className = 'mf-stage-scroll';
+    const inner = document.createElement('div');
+    inner.className = 'mf-container';
+    scroll.appendChild(inner);
+    stage.appendChild(scroll);
+
+    if (this.view === 'queue') {
+      this.renderScheduleBoardView(inner);
+      return;
+    }
     if (this.view === 'drafts') {
       this.renderDraftsView(inner, pendingDrafts);
       return;
@@ -211,11 +236,224 @@ export class FlowWorkspaceController {
     await this.renderFlowStage(inner, flow);
   }
 
+  private buildQueueOrderRail(flow: ReturnType<MemoFlowRepository['getUnifiedFlow']>): HTMLElement {
+    const overview = this.repo.getScheduleOverview({ mode: this.mode, diveId: this.activeDiveId });
+    const activeHead =
+      (this.selectedBlockId ? flow.queue.find((q) => q.blockId === this.selectedBlockId) : null) ??
+      flow.queue[0];
+
+    const rail = document.createElement('aside');
+    rail.className = 'mf-queue-rail';
+    rail.innerHTML = `
+      <div class="mf-queue-rail-head">
+        <span>今日推送顺序 (${flow.queue.length})</span>
+        <button id="mf-rail-all" class="mf-btn" style="padding:3px 8px;font-size:12px;" type="button">完整排程 (${overview.upcoming.length})</button>
+      </div>
+      <div class="mf-queue-rail-list" id="mf-rail-list"></div>
+    `;
+    rail.querySelector('#mf-rail-all')!.addEventListener('click', () => {
+      this.view = 'queue';
+      void this.render();
+    });
+
+    const listEl = rail.querySelector('#mf-rail-list') as HTMLDivElement;
+    if (flow.queue.length === 0) {
+      listEl.innerHTML = `<div style="padding:16px 10px;font-size:12px;color:var(--b3-theme-on-surface);">今日队列已清空；未来已排程 <strong>${overview.upcoming.length}</strong> 条，可点右上角「完整排程」查看或提前学习。</div>`;
+      return rail;
+    }
+
+    flow.queue.forEach((entry, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isCur = activeHead?.blockId === entry.blockId;
+      btn.className = `mf-q-row ${isCur ? 'is-current' : ''}`;
+      const streamTag = entry.stream === 'reading' ? (entry.node.kind === 'excerpt' ? '摘录' : '阅读') : '闪卡';
+      const reasonTag = entry.isShortTermStep
+        ? '短期步'
+        : entry.isAbsolutePriority
+          ? 'P0置顶'
+          : `P${entry.node.effectivePriority}`;
+      btn.innerHTML = `
+        <span class="mf-q-idx mf-tabular">#${idx + 1}</span>
+        <div style="flex:1;min-width:0;">
+          <div class="mf-q-title">${escapeHtml(entry.node.title)}</div>
+          <div class="mf-q-sub">
+            <span>${streamTag}</span>
+            <span style="${entry.isAbsolutePriority ? 'color:var(--mf-danger);font-weight:700;' : ''}">${reasonTag}</span>
+            ${entry.node.reps > 0 ? `<span>第${entry.node.reps + 1}次</span>` : '<span>新</span>'}
+          </div>
+        </div>
+      `;
+      btn.addEventListener('click', () => {
+        this.selectedBlockId = entry.blockId;
+        this.revealed = false;
+        void this.render();
+      });
+      listEl.appendChild(btn);
+    });
+    return rail;
+  }
+
+  private renderScheduleBoardView(container: HTMLElement): void {
+    const nowMs = Date.now();
+    const overview = this.repo.getScheduleOverview({ mode: this.mode, diveId: this.activeDiveId, nowMs });
+
+    const headerHtml = document.createElement('div');
+    headerHtml.style.marginBottom = '18px';
+    headerHtml.innerHTML = `
+      <h2 class="mf-card-title" style="margin-bottom:6px;">渐进学习队列与排程总览</h2>
+      <p style="margin:0;font-size:13px;color:var(--b3-theme-on-surface);">
+        排序流水线：<strong>① 短期学习步</strong> → <strong>② P0 绝对置顶</strong> → <strong>③ 优先级 P1~P9 + 相对逾期压力排序 + 层次路径打散（防同章扎堆）</strong> → <strong>④ 推荐混合模式按 1 阅读 : 5 闪卡穿插推送</strong>。原地修改任意项优先级会立刻重新排序。
+      </p>
+    `;
+    container.appendChild(headerHtml);
+
+    // 1. Today's exact ordered queue
+    const sec1Title = document.createElement('h3');
+    sec1Title.style.cssText = 'font-size:15px;font-weight:650;margin:16px 0 10px;';
+    sec1Title.textContent = `一、今日待推进顺序（共 ${overview.flow.queue.length} 项）`;
+    container.appendChild(sec1Title);
+
+    if (overview.flow.queue.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'mf-sched-row';
+      empty.textContent = '今日到期队列为空；可从下方「后续已排程」里把某章提前到今天学习，或点顶栏「大 PDF 自动拆章」导入教材。';
+      container.appendChild(empty);
+    } else {
+      overview.flow.queue.forEach((entry, idx) => {
+        const n = entry.node;
+        const row = document.createElement('div');
+        row.className = 'mf-sched-row';
+        const kindLabel = entry.stream === 'reading' ? (n.kind === 'excerpt' ? '渐进摘录' : '渐进阅读') : `FSRS 闪卡 (${n.clozeKind ?? 'qa'})`;
+        const reason = entry.isShortTermStep
+          ? '短期遗忘临界步'
+          : entry.isAbsolutePriority
+            ? 'P0 绝对置顶'
+            : this.mode === 'recommended'
+              ? `1:5 穿插 · ${getReadingIntervalGrowthFactor(n.effectivePriority)}x`
+              : `优先级 P${n.effectivePriority}`;
+
+        row.innerHTML = `
+          <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:220px;">
+            <strong class="mf-tabular" style="min-width:28px;color:var(--mf-accent-ink);">#${idx + 1}</strong>
+            <div>
+              <div style="font-weight:600;">${escapeHtml(n.title)}</div>
+              <div style="font-size:12px;color:var(--b3-theme-on-surface);display:flex;gap:8px;flex-wrap:wrap;margin-top:2px;">
+                <span class="mf-badge ${entry.isAbsolutePriority ? 'mf-badge--abs' : ''}">${kindLabel}</span>
+                <span>${reason}</span>
+                <span>已复习 ${n.reps} 次</span>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <select class="mf-select" data-prio-id="${escapeHtml(n.blockId)}" title="修改优先级">
+              ${PUSH_QUEUE_PRIORITIES.map((p) => `<option value="${p}" ${n.effectivePriority === p ? 'selected' : ''}>P${p}${p === 0 ? ' 置顶' : ''}</option>`).join('')}
+            </select>
+            <button class="mf-btn mf-btn--primary" data-study-id="${escapeHtml(n.blockId)}" type="button">立刻学</button>
+            <button class="mf-btn" data-jump-id="${escapeHtml(n.blockId)}" type="button">原块</button>
+          </div>
+        `;
+        row.querySelector<HTMLSelectElement>('[data-prio-id]')!.addEventListener('change', async (e) => {
+          const p = Number((e.target as HTMLSelectElement).value) as PushQueuePriority;
+          await this.repo.setNodePriority(n.blockId, p);
+          this.callbacks.onStateChanged();
+          await this.render();
+        });
+        row.querySelector('[data-study-id]')!.addEventListener('click', () => {
+          this.selectedBlockId = n.blockId;
+          this.view = 'flow';
+          this.revealed = false;
+          void this.render();
+        });
+        row.querySelector('[data-jump-id]')!.addEventListener('click', () => this.callbacks.onOpenBlock(n.blockId));
+        container.appendChild(row);
+      });
+    }
+
+    // 2. Upcoming scheduled / staggered items
+    const sec2Title = document.createElement('h3');
+    sec2Title.style.cssText = 'font-size:15px;font-weight:650;margin:22px 0 10px;';
+    sec2Title.textContent = `二、后续已排程 / 错峰等待中（共 ${overview.upcoming.length} 项）`;
+    container.appendChild(sec2Title);
+
+    if (overview.upcoming.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'mf-sched-row';
+      empty.textContent = '暂无未来排程节点。';
+      container.appendChild(empty);
+    } else {
+      for (const item of overview.upcoming.slice(0, 60)) {
+        const n = item.node;
+        const delta = Math.max(0, item.effectiveDueAt - nowMs);
+        const dateStr = new Date(item.effectiveDueAt).toISOString().slice(0, 10);
+        const row = document.createElement('div');
+        row.className = 'mf-sched-row';
+        row.innerHTML = `
+          <div style="flex:1;min-width:220px;">
+            <div style="font-weight:600;">${escapeHtml(n.title)}</div>
+            <div style="font-size:12px;color:var(--b3-theme-on-surface);display:flex;gap:8px;flex-wrap:wrap;margin-top:2px;">
+              <span class="mf-badge">${n.kind === 'topic' || n.kind === 'excerpt' ? '阅读' : '闪卡'}</span>
+              <span class="mf-tabular">下次推送：<strong>${formatIntervalShort(delta)}后</strong>（${dateStr}）</span>
+              <span>P${n.effectivePriority}</span>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="mf-btn" data-pull-today="${escapeHtml(n.blockId)}" type="button">提前到今天学</button>
+            <button class="mf-btn" data-jump-up="${escapeHtml(n.blockId)}" type="button">原块</button>
+          </div>
+        `;
+        row.querySelector('[data-pull-today]')!.addEventListener('click', async () => {
+          await this.repo.bringNodeToToday(n.blockId);
+          this.selectedBlockId = n.blockId;
+          this.view = 'flow';
+          showMessage(`已将「${n.title}」提前到今天开始学习`);
+          this.callbacks.onStateChanged();
+          await this.render();
+        });
+        row.querySelector('[data-jump-up]')!.addEventListener('click', () => this.callbacks.onOpenBlock(n.blockId));
+        container.appendChild(row);
+      }
+    }
+
+    // 3. Dismissed / Sleeping branches
+    if (overview.archived.length > 0) {
+      const sec3Title = document.createElement('h3');
+      sec3Title.style.cssText = 'font-size:15px;font-weight:650;margin:22px 0 10px;';
+      sec3Title.textContent = `三、已消化 / 休眠归档（共 ${overview.archived.length} 项）`;
+      container.appendChild(sec3Title);
+
+      for (const item of overview.archived.slice(0, 40)) {
+        const n = item.node;
+        const row = document.createElement('div');
+        row.className = 'mf-sched-row';
+        row.innerHTML = `
+          <div style="flex:1;min-width:200px;">
+            <div style="font-weight:500;">${escapeHtml(n.title)}</div>
+            <div style="font-size:12px;color:var(--b3-theme-on-surface);">${item.reason === 'dismissed' ? '已标记消化退出队列' : '所在文档分支已休眠'}</div>
+          </div>
+          <button class="mf-btn" data-restore-id="${escapeHtml(n.blockId)}" type="button">恢复到今日队列</button>
+        `;
+        row.querySelector('[data-restore-id]')!.addEventListener('click', async () => {
+          if (item.reason === 'inactive_branch') {
+            await this.repo.toggleInactiveBranch(n.rootDocId);
+          }
+          await this.repo.bringNodeToToday(n.blockId);
+          showMessage(`已恢复「${n.title}」进入今日队列`);
+          this.callbacks.onStateChanged();
+          await this.render();
+        });
+        container.appendChild(row);
+      }
+    }
+  }
+
   private async renderFlowStage(
     container: HTMLElement,
     flow: ReturnType<MemoFlowRepository['getUnifiedFlow']>,
   ): Promise<void> {
-    const head = flow.queue[0];
+    const head =
+      (this.selectedBlockId ? flow.queue.find((q) => q.blockId === this.selectedBlockId) : null) ??
+      flow.queue[0];
     if (!head) {
       container.innerHTML = `
         <div style="text-align:center;padding:48px 16px;">

@@ -3,7 +3,7 @@ import type { MemoFlowRepository } from '../repository.js';
 import { escapeHtml } from './render-helpers.js';
 
 export interface DockPanelCallbacks {
-  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' | 'automation' }) => void;
+  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'drafts' | 'dives' | 'automation' }) => void;
   onOpenPdfAutoImport: () => void;
   onCaptureCurrentBlock: () => Promise<void>;
 }
@@ -58,12 +58,22 @@ export class DockPanelController {
           </div>
           <div style="display:flex;gap:6px;margin-bottom:6px;">
             <button id="mf-dock-open" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;" type="button">进入渐进工作台</button>
-            ${
-              flow.stats.draftsCount > 0
-                ? `<button id="mf-dock-drafts" class="mf-btn" type="button">审草稿</button>`
-                : ''
-            }
+            <button id="mf-dock-queue" class="mf-btn" type="button">排程顺序</button>
           </div>
+          ${
+            flow.queue.length > 0
+              ? `<div style="margin-bottom:8px;padding:6px 8px;border-radius:7px;background:var(--b3-theme-surface);border:1px solid var(--b3-border-color);font-size:12px;">
+                  <div style="font-weight:600;margin-bottom:4px;color:var(--b3-theme-on-surface);">接下来推送顺序：</div>
+                  ${flow.queue
+                    .slice(0, 3)
+                    .map(
+                      (q, i) =>
+                        `<div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:2px 0;"><strong>#${i + 1}</strong> [${q.stream === 'reading' ? '读' : '卡'} P${q.node.effectivePriority}] ${escapeHtml(q.node.title)}</div>`,
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
           <button id="mf-dock-pdf-auto" class="mf-btn" style="width:100%;justify-content:center;" type="button">大 PDF 一键自动拆章入队</button>
         </div>
 
@@ -119,8 +129,8 @@ export class DockPanelController {
     `;
 
     this.container.querySelector('#mf-dock-open')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'flow' }));
+    this.container.querySelector('#mf-dock-queue')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'queue' }));
     this.container.querySelector('#mf-dock-pdf-auto')!.addEventListener('click', () => this.callbacks.onOpenPdfAutoImport());
-    this.container.querySelector('#mf-dock-drafts')?.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'drafts' }));
     this.container.querySelector('#mf-dock-anchor')!.addEventListener('click', () => void this.callbacks.onCaptureCurrentBlock());
     this.container.querySelector('#mf-dock-auto-cfg')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'automation' }));
     this.container.querySelector('#mf-dock-autotrack')!.addEventListener('change', async (e) => {

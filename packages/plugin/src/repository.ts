@@ -469,6 +469,63 @@ export class MemoFlowRepository {
     return node;
   }
 
+  public async bringNodeToToday(blockId: string, nowMs = Date.now()): Promise<IrNodeRecord> {
+    await this.load();
+    const node = this.state.nodes[blockId];
+    if (!node) throw new Error(`节点 ${blockId} 不存在`);
+    node.lifecycle = 'active';
+    node.dueAt = nowMs;
+    node.postponeUntil = null;
+    await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
+    return node;
+  }
+
+  public getScheduleOverview(options: { mode?: ReviewSessionMode; diveId?: string | null; nowMs?: number } = {}) {
+    const nowMs = options.nowMs ?? Date.now();
+    const flow = this.getUnifiedFlow({ mode: options.mode, diveId: options.diveId, nowMs });
+    const inactiveSet = new Set(this.state.inactiveRootIds);
+    const inTodaySet = new Set(flow.queue.map((q) => q.blockId));
+
+    const dive = options.diveId ? this.state.dives[options.diveId] : null;
+    const diveSet = dive ? new Set(dive.sourceIds) : null;
+    const matchesDive = (n: IrNodeRecord) =>
+      !diveSet ||
+      diveSet.has(n.blockId) ||
+      diveSet.has(n.rootDocId) ||
+      diveSet.has(n.notebookId) ||
+      n.pathNodeIds.some((id) => diveSet.has(id));
+
+    const upcoming: Array<{ node: IrNodeRecord; effectiveDueAt: number }> = [];
+    const archived: Array<{ node: IrNodeRecord; reason: 'dismissed' | 'inactive_branch' }> = [];
+
+    for (const node of Object.values(this.state.nodes)) {
+      if (!matchesDive(node)) continue;
+      if (node.lifecycle === 'dismissed') {
+        archived.push({ node, reason: 'dismissed' });
+        continue;
+      }
+      if (node.pathNodeIds.some((id) => inactiveSet.has(id))) {
+        archived.push({ node, reason: 'inactive_branch' });
+        continue;
+      }
+      if (node.lifecycle !== 'active' || inTodaySet.has(node.blockId)) continue;
+      const effDue =
+        node.dueAt === null
+          ? null
+          : node.postponeUntil === null
+            ? node.dueAt
+            : Math.max(node.dueAt, node.postponeUntil);
+      if (effDue !== null) {
+        upcoming.push({ node, effectiveDueAt: effDue });
+      }
+    }
+
+    upcoming.sort((a, b) => a.effectiveDueAt - b.effectiveDueAt || a.node.effectivePriority - b.node.effectivePriority);
+    archived.sort((a, b) => (b.node.lastHandledAt ?? b.node.createdAt) - (a.node.lastHandledAt ?? a.node.createdAt));
+
+    return { flow, upcoming, archived, inactiveRootIds: [...inactiveSet] };
+  }
+
   public async setNodePriority(blockId: string, priority: PushQueuePriority): Promise<IrNodeRecord> {
     await this.load();
     const node = this.state.nodes[blockId];
