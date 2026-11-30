@@ -24,7 +24,8 @@ function discoverWorkspaces() {
       const list = JSON.parse(readFileSync(wsConf, 'utf8'));
       if (Array.isArray(list)) {
         for (const item of list) {
-          if (item?.path) candidates.push(item.path);
+          if (typeof item === 'string' && item.trim()) candidates.push(item.trim());
+          else if (item?.path) candidates.push(item.path);
         }
       }
     } catch {
