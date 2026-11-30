@@ -1,0 +1,213 @@
+export interface SiYuanNotebook {
+  id: string;
+  name: string;
+  closed: boolean;
+}
+
+export interface SiYuanSqlBlock {
+  id: string;
+  parent_id: string;
+  root_id: string;
+  box: string;
+  path: string;
+  hpath: string;
+  name: string;
+  alias: string;
+  type: string;
+  subtype: string;
+  content: string;
+  markdown: string;
+  fcontent?: string;
+  ial?: string;
+  created?: string;
+  updated?: string;
+}
+
+export interface SiYuanApiTransport {
+  postJson<T = unknown>(endpoint: string, payload?: Record<string, unknown>): Promise<T>;
+  getFileText(path: string): Promise<string | null>;
+  putFileText(path: string, content: string): Promise<void>;
+}
+
+interface KernelEnvelope<T> {
+  code: number;
+  msg: string;
+  data: T;
+}
+
+/**
+ * Works both inside SiYuan's frontend WebView (baseUrl = '') and from Node.js / MCP bridge
+ * against a live SiYuan kernel (e.g. http://127.0.0.1:6806 + Authorization: Token <token>).
+ */
+export class SiYuanKernelClient implements SiYuanApiTransport {
+  private readonly baseUrl: string;
+  private readonly token: string;
+
+  constructor(options: { baseUrl?: string; token?: string } = {}) {
+    this.baseUrl = (options.baseUrl ?? '').replace(/\/+$/, '');
+    this.token = options.token ?? '';
+  }
+
+  private headers(extra?: Record<string, string>): Record<string, string> {
+    return {
+      ...(this.token ? { Authorization: `Token ${this.token}` } : {}),
+      ...extra,
+    };
+  }
+
+  public async postJson<T = unknown>(
+    endpoint: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<T> {
+    const resp = await fetch(`${this.baseUrl}${endpoint}`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      throw new Error(`SiYuan API ${endpoint} HTTP ${resp.status}`);
+    }
+    const json = (await resp.json()) as KernelEnvelope<T>;
+    if (json.code !== 0) {
+      throw new Error(`SiYuan API ${endpoint} failed (${json.code}): ${json.msg}`);
+    }
+    return json.data;
+  }
+
+  public async getFileText(path: string): Promise<string | null> {
+    const resp = await fetch(`${this.baseUrl}/api/file/getFile`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ path }),
+    });
+    if (resp.status === 404 || resp.status === 202) return null;
+    const text = await resp.text();
+    // SiYuan returns JSON { code: 404, msg: ... } with HTTP 200/202 when file doesn't exist
+    if (text.startsWith('{"code":404') || text.startsWith('{"code": 404')) {
+      return null;
+    }
+    return text;
+  }
+
+  public async putFileText(path: string, content: string): Promise<void> {
+    const form = new FormData();
+    form.append('path', path);
+    form.append('isDir', 'false');
+    form.append('modTime', String(Math.floor(Date.now() / 1000)));
+    form.append('file', new Blob([content], { type: 'application/json; charset=utf-8' }), 'data.json');
+    const resp = await fetch(`${this.baseUrl}/api/file/putFile`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: form,
+    });
+    if (!resp.ok) {
+      throw new Error(`SiYuan putFile(${path}) HTTP ${resp.status}`);
+    }
+    const json = (await resp.json()) as KernelEnvelope<unknown>;
+    if (json.code !== 0) {
+      throw new Error(`SiYuan putFile(${path}) failed (${json.code}): ${json.msg}`);
+    }
+  }
+
+  public async listNotebooks(): Promise<SiYuanNotebook[]> {
+    const data = await this.postJson<{ notebooks: SiYuanNotebook[] }>('/api/notebook/lsNotebooks', {});
+    return (data?.notebooks ?? []).filter((n) => !n.closed);
+  }
+
+  public async querySql(stmt: string): Promise<SiYuanSqlBlock[]> {
+    const rows = await this.postJson<SiYuanSqlBlock[] | null>('/api/query/sql', { stmt });
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  public async getBlockById(blockId: string): Promise<SiYuanSqlBlock | null> {
+    const safeId = blockId.replace(/'/g, "''");
+    const rows = await this.querySql(`SELECT * FROM blocks WHERE id = '${safeId}' LIMIT 1`);
+    return rows[0] ?? null;
+  }
+
+  public async getBlockKramdown(blockId: string): Promise<string> {
+    const data = await this.postJson<{ id: string; kramdown: string }>('/api/block/getBlockKramdown', {
+      id: blockId,
+    });
+    return data?.kramdown ?? '';
+  }
+
+  public async getBlockAttrs(blockId: string): Promise<Record<string, string>> {
+    const data = await this.postJson<Record<string, string> | null>('/api/attr/getBlockAttrs', {
+      id: blockId,
+    });
+    return data ?? {};
+  }
+
+  public async setBlockAttrs(blockId: string, attrs: Record<string, string>): Promise<void> {
+    await this.postJson('/api/attr/setBlockAttrs', { id: blockId, attrs });
+  }
+
+  public async appendChildBlock(parentId: string, markdown: string): Promise<string> {
+    const ops = await this.postJson<
+      Array<{ doOperations?: Array<{ id?: string }> }>
+    >('/api/block/appendBlock', {
+      dataType: 'markdown',
+      data: markdown,
+      parentID: parentId,
+    });
+    const createdId = ops?.[0]?.doOperations?.[0]?.id;
+    if (!createdId) {
+      throw new Error('SiYuan appendBlock did not return created block ID');
+    }
+    return createdId;
+  }
+
+  public async insertAfterBlock(previousId: string, markdown: string): Promise<string> {
+    const ops = await this.postJson<
+      Array<{ doOperations?: Array<{ id?: string }> }>
+    >('/api/block/insertBlock', {
+      dataType: 'markdown',
+      data: markdown,
+      previousID: previousId,
+    });
+    const createdId = ops?.[0]?.doOperations?.[0]?.id;
+    if (!createdId) {
+      throw new Error('SiYuan insertBlock did not return created block ID');
+    }
+    return createdId;
+  }
+
+  public async getSurroundingBlocks(rootDocId: string, targetBlockId: string, windowSize = 3): Promise<SiYuanSqlBlock[]> {
+    const safeDoc = rootDocId.replace(/'/g, "''");
+    const rows = await this.querySql(
+      `SELECT id, parent_id, root_id, box, path, hpath, type, subtype, content, markdown FROM blocks WHERE root_id = '${safeDoc}' AND type != 'd' ORDER BY sort ASC LIMIT 200`,
+    );
+    const idx = rows.findIndex((r) => r.id === targetBlockId);
+    if (idx === -1) return rows.slice(0, windowSize * 2 + 1);
+    const start = Math.max(0, idx - windowSize);
+    const end = Math.min(rows.length, idx + windowSize + 1);
+    return rows.slice(start, end);
+  }
+}
+
+const IMAGE_ASSET_RE = /!\[[^\]]*\]\((assets\/[^)\s]+)\)/g;
+const PDF_REF_RE = /\((assets\/[^)\s]+\.pdf)\)/i;
+
+export function extractAssetImagesFromMarkdown(markdown: string): string[] {
+  const found = new Set<string>();
+  for (const m of markdown.matchAll(IMAGE_ASSET_RE)) {
+    if (m[1]) found.add(m[1]);
+  }
+  return [...found];
+}
+
+export function extractPdfAssetFromMarkdown(markdown: string): string | null {
+  const m = PDF_REF_RE.exec(markdown);
+  return m?.[1] ?? null;
+}
+
+/**
+ * Strips SiYuan Kramdown inline attribute lists like {: id="..." updated="..."} for clean reading.
+ */
+export function stripKramdownIal(kramdown: string): string {
+  return kramdown
+    .replace(/\{:\s*[^}]+\}/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}

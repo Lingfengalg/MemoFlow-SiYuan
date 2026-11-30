@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Unit Tests & Plugin Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build core, SiYuan plugin (package.zip), and MCP bridge
+        run: npm run build
+
+      - name: Run unit & MCP protocol tests
+        run: npm test
+
+      - name: Verify SiYuan Bazaar package.zip artifact
+        shell: bash
+        run: |
+          test -f packages/plugin/package.zip
+          test -f packages/plugin/dist/index.js
+          test -f packages/plugin/dist/plugin.json
+          test -f packages/mcp-bridge/dist-plugin/mcp-server.mjs
+          ls -lh packages/plugin/package.zip

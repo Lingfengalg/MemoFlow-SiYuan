@@ -1,0 +1,204 @@
+export const PUSH_QUEUE_PRIORITIES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+export const REGULAR_PUSH_QUEUE_PRIORITIES = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+
+export type PushQueuePriority = (typeof PUSH_QUEUE_PRIORITIES)[number];
+export type RegularPushQueuePriority = (typeof REGULAR_PUSH_QUEUE_PRIORITIES)[number];
+
+export type NodeKind = 'topic' | 'excerpt' | 'item' | 'exercise';
+export type NodeLifecycle = 'active' | 'dismissed' | 'inactive' | 'draft';
+export type PushQueueStream = 'reading' | 'fsrs';
+export type ReviewSessionMode = 'recommended' | 'review-first' | 'reading-only';
+export type ClozeKind = 'qa' | 'text' | 'formula' | 'image';
+export type FsrsRatingValue = 1 | 2 | 3 | 4;
+
+export interface PushQueueMixRatio {
+  reading: number;
+  fsrs: number;
+}
+
+export interface ReadingIntervalGrowthFactorRange {
+  min: number;
+  max: number;
+}
+
+export interface UnifiedFlowRules {
+  defaultPriority: RegularPushQueuePriority;
+  queueMixRatio: PushQueueMixRatio;
+  readingInitialIntervalMs: number;
+  readingIntervalGrowthFactorRange: ReadingIntervalGrowthFactorRange;
+  dailyReadingBudget: number;
+  dailyFsrsBudget: number;
+  studyTz: string;
+  cutoffHour: number;
+  dailyStreakTarget: number;
+}
+
+export interface FsrsCardSnapshot {
+  due: string;
+  stability: number;
+  difficulty: number;
+  scheduled_days: number;
+  learning_steps: number;
+  reps: number;
+  lapses: number;
+  state: number; // 0=New, 1=Learning, 2=Review, 3=Relearning
+  last_review?: string;
+}
+
+export interface FormulaClozeRange {
+  start: number;
+  end: number;
+  group: number;
+  hint?: string;
+}
+
+export interface FormulaClozeSpec {
+  latex: string;
+  displayMode?: boolean;
+  ranges: FormulaClozeRange[];
+}
+
+export interface ImageClozeMask {
+  id: string;
+  /** Normalized 0..1 coordinates relative to image dimensions */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  group: number;
+  label?: string;
+}
+
+export interface ImageClozeSpec {
+  assetPath: string;
+  masks: ImageClozeMask[];
+  hideAllGuessOne?: boolean;
+}
+
+export interface SourceAnchorRef {
+  notebookId?: string;
+  docId?: string;
+  blockId?: string;
+  pdfAsset?: string | null;
+  pdfPage?: number | null;
+  quote?: string;
+}
+
+export interface IrNodeRecord {
+  blockId: string;
+  rootDocId: string;
+  notebookId: string;
+  parentBlockId: string | null;
+  /** Hierarchical path from notebook -> doc -> ancestors -> blockId for dispersion */
+  pathNodeIds: string[];
+  title: string;
+  kind: NodeKind;
+  lifecycle: NodeLifecycle;
+  /** Null means inherit from parent chain */
+  explicitPriority: PushQueuePriority | null;
+  /** Resolved effective priority (0 = absolute top, 1..9 regular) */
+  effectivePriority: PushQueuePriority;
+  createdAt: number;
+  dueAt: number | null;
+  postponeUntil: number | null;
+  intervalMs: number;
+  reps: number;
+  lapses: number;
+  lastHandledAt: number | null;
+  /** Optional reading progress bookmark inside a long Topic */
+  readingScrollRatio?: number;
+  readingAnchorBlockId?: string | null;
+  /** FSRS card snapshot (for item / exercise) */
+  fsrs?: FsrsCardSnapshot | null;
+  /** Card rendering details */
+  clozeKind?: ClozeKind;
+  clozeGroup?: number;
+  frontMd?: string;
+  backMd?: string;
+  formulaCloze?: FormulaClozeSpec | null;
+  imageCloze?: ImageClozeSpec | null;
+  /** Prerequisite topic/excerpt blockIds that should be digested/reviewed before exercise unlocks */
+  prereqBlockIds?: string[];
+  sourceAnchor?: SourceAnchorRef | null;
+}
+
+export interface DiveCollection {
+  id: string;
+  name: string;
+  description: string;
+  /** Block IDs, Doc IDs, or Notebook IDs included in this Dive */
+  sourceIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ReadingAnchorPayload {
+  id: string;
+  blockId: string;
+  rootDocId: string;
+  notebookId: string;
+  title: string;
+  selectedText: string;
+  surroundingMarkdown: string;
+  /** Relative SiYuan asset paths like assets/formula-xxx.png */
+  assetImages: string[];
+  pdfAsset?: string | null;
+  pdfPage?: number | null;
+  userQuestion: string;
+  capturedAt: number;
+}
+
+export interface DraftCardRecord {
+  id: string;
+  idempotencyKey: string;
+  sourceBlockId: string;
+  parentDocId: string;
+  notebookId: string;
+  title: string;
+  clozeKind: ClozeKind;
+  frontMd: string;
+  backMd: string;
+  formulaCloze?: FormulaClozeSpec | null;
+  imageCloze?: ImageClozeSpec | null;
+  priority: PushQueuePriority;
+  aiNote?: string;
+  createdAt: number;
+  status: 'pending' | 'approved' | 'discarded';
+  approvedBlockId?: string | null;
+}
+
+export type ActivityEventType =
+  | 'review_item'
+  | 'advance_reading'
+  | 'extract_create'
+  | 'cloze_create'
+  | 'focus_chunk';
+
+export interface ActivityEvent {
+  id: string;
+  studyDayKey: string;
+  type: ActivityEventType;
+  blockId?: string | null;
+  score: number;
+  createdAt: number;
+}
+
+export const DEFAULT_ACTIVITY_SCORES: Readonly<Record<ActivityEventType, number>> = Object.freeze({
+  review_item: 3,
+  advance_reading: 4,
+  extract_create: 3,
+  cloze_create: 4,
+  focus_chunk: 5,
+});
+
+export const DEFAULT_UNIFIED_FLOW_RULES: Readonly<UnifiedFlowRules> = Object.freeze({
+  defaultPriority: 5,
+  queueMixRatio: Object.freeze({ reading: 1, fsrs: 5 }),
+  readingInitialIntervalMs: 24 * 60 * 60 * 1000,
+  readingIntervalGrowthFactorRange: Object.freeze({ min: 1.1, max: 1.5 }),
+  dailyReadingBudget: 12,
+  dailyFsrsBudget: 40,
+  studyTz: 'Asia/Shanghai',
+  cutoffHour: 4,
+  dailyStreakTarget: 20,
+});

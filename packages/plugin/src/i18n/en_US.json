@@ -1,0 +1,14 @@
+{
+  "pluginTitle": "MemoFlow IR",
+  "openFlow": "Open MemoFlow Unified Flow",
+  "enrollReading": "Add to Incremental Reading Queue (Topic)",
+  "extractSelection": "Extract Selection as Incremental Child",
+  "sendToAi": "Send Context to AI Companion (Antigravity)",
+  "formulaCloze": "Create Formula Cloze Card",
+  "imageCloze": "Create Image Occlusion Card",
+  "dockTitle": "MemoFlow",
+  "enrolledMsg": "Enrolled into incremental reading queue (Priority P${priority})",
+  "extractedMsg": "Created anchored extract and queued for reading",
+  "anchorCapturedMsg": "Synced active reading anchor to Antigravity (${images} images)",
+  "noActiveBlock": "Place your cursor in a SiYuan block or select text first"
+}

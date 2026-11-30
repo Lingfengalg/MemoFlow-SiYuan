@@ -1,0 +1,163 @@
+import { showMessage } from 'siyuan';
+import type { MemoFlowRepository } from '../repository.js';
+import { escapeHtml } from './render-helpers.js';
+
+export interface DockPanelCallbacks {
+  onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'drafts' | 'dives' }) => void;
+  onCaptureCurrentBlock: () => Promise<void>;
+}
+
+export class DockPanelController {
+  private focusTimerId: number | null = null;
+  private focusRemainingSec = 25 * 60;
+  private focusRunning = false;
+
+  constructor(
+    private readonly container: HTMLElement,
+    private readonly repo: MemoFlowRepository,
+    private readonly callbacks: DockPanelCallbacks,
+  ) {}
+
+  public destroy(): void {
+    if (this.focusTimerId !== null) {
+      window.clearInterval(this.focusTimerId);
+      this.focusTimerId = null;
+    }
+  }
+
+  public async render(): Promise<void> {
+    await this.repo.load();
+    const flow = this.repo.getUnifiedFlow({ mode: 'recommended' });
+    const hm = this.repo.getHeatmap(98);
+    const anchor = this.repo.activeAnchor;
+
+    const mm = String(Math.floor(this.focusRemainingSec / 60)).padStart(2, '0');
+    const ss = String(this.focusRemainingSec % 60).padStart(2, '0');
+
+    this.container.innerHTML = `
+      <div class="mf-dock">
+        <div class="mf-dock-section">
+          <div class="mf-dock-title">
+            <span>今日渐进流</span>
+            <span class="mf-tabular">P0: ${flow.stats.absolutePriorityDue}</span>
+          </div>
+          <div class="mf-metrics-row mf-tabular">
+            <div class="mf-metric">
+              <strong>${flow.stats.readingDue}</strong>
+              <span>待读切片</span>
+            </div>
+            <div class="mf-metric">
+              <strong>${flow.stats.fsrsDue}</strong>
+              <span>到期闪卡</span>
+            </div>
+            <div class="mf-metric">
+              <strong>${flow.stats.draftsCount}</strong>
+              <span>AI 草稿</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button id="mf-dock-open" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;" type="button">进入渐进工作台</button>
+            ${
+              flow.stats.draftsCount > 0
+                ? `<button id="mf-dock-drafts" class="mf-btn" type="button">审草稿</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="mf-dock-section">
+          <div class="mf-dock-title">
+            <span>洛谷 04:00 打卡热力图</span>
+            <span class="mf-tabular" style="color:var(--mf-accent-ink);">${hm.todayScore}/${hm.dailyTarget} · 连击 ${hm.currentStreak}天</span>
+          </div>
+          <div class="mf-heatmap-grid">
+            ${hm.days
+              .map(
+                (d) =>
+                  `<div class="mf-hm-cell mf-hm-l${d.level}" title="${d.dayKey}: ${d.score} 分（${d.eventsCount} 次学习）"></div>`,
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="mf-dock-section">
+          <div class="mf-dock-title">
+            <span>专注计时（计入打卡分）</span>
+            <strong class="mf-tabular" id="mf-focus-clock">${mm}:${ss}</strong>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button id="mf-focus-toggle" class="mf-btn" style="flex:1;justify-content:center;" type="button">
+              ${this.focusRunning ? '暂停计时' : '开始 25m 专注'}
+            </button>
+            <button id="mf-focus-record" class="mf-btn" type="button">结算</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="mf-dock-title">
+            <span>Antigravity 免截图伴读</span>
+          </div>
+          <div style="font-size:12px;color:var(--b3-theme-on-surface);margin-bottom:8px;">
+            ${
+              anchor
+                ? `当前锚点：<strong>${escapeHtml(anchor.title)}</strong>（${anchor.assetImages.length} 张插图/裁图）`
+                : '尚未捕获伴读锚点。点击下方按钮即可把当前段落/PDF截图同步给 AI。'
+            }
+          </div>
+          <button id="mf-dock-anchor" class="mf-btn" style="width:100%;justify-content:center;" type="button">
+            捕获当前块发给 Antigravity
+          </button>
+        </div>
+      </div>
+    `;
+
+    this.container.querySelector('#mf-dock-open')!.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'flow' }));
+    this.container.querySelector('#mf-dock-drafts')?.addEventListener('click', () => this.callbacks.onOpenFlow({ view: 'drafts' }));
+    this.container.querySelector('#mf-dock-anchor')!.addEventListener('click', () => void this.callbacks.onCaptureCurrentBlock());
+
+    this.container.querySelector('#mf-focus-toggle')!.addEventListener('click', () => {
+      if (this.focusRunning) {
+        if (this.focusTimerId !== null) window.clearInterval(this.focusTimerId);
+        this.focusTimerId = null;
+        this.focusRunning = false;
+      } else {
+        this.focusRunning = true;
+        this.focusTimerId = window.setInterval(() => {
+          this.focusRemainingSec = Math.max(0, this.focusRemainingSec - 1);
+          const clock = this.container.querySelector('#mf-focus-clock');
+          if (clock) {
+            const m = String(Math.floor(this.focusRemainingSec / 60)).padStart(2, '0');
+            const s = String(this.focusRemainingSec % 60).padStart(2, '0');
+            clock.textContent = `${m}:${s}`;
+          }
+          if (this.focusRemainingSec === 0) {
+            if (this.focusTimerId !== null) window.clearInterval(this.focusTimerId);
+            this.focusTimerId = null;
+            this.focusRunning = false;
+            this.focusRemainingSec = 25 * 60;
+            void this.repo.recordFocusChunk(25 * 60).then((sc) => {
+              showMessage(`完成 25 分钟专注！获得 +${sc} 洛谷打卡分`);
+              void this.render();
+            });
+          }
+        }, 1000);
+      }
+      void this.render();
+    });
+
+    this.container.querySelector('#mf-focus-record')!.addEventListener('click', async () => {
+      const elapsed = 25 * 60 - this.focusRemainingSec;
+      if (elapsed < 60) {
+        showMessage('至少专注 1 分钟后再结算打卡分');
+        return;
+      }
+      if (this.focusTimerId !== null) window.clearInterval(this.focusTimerId);
+      this.focusTimerId = null;
+      this.focusRunning = false;
+      this.focusRemainingSec = 25 * 60;
+      const sc = await this.repo.recordFocusChunk(elapsed);
+      showMessage(`已结算 ${Math.round(elapsed / 60)} 分钟专注，获得 +${sc} 打卡分`);
+      await this.render();
+    });
+  }
+}

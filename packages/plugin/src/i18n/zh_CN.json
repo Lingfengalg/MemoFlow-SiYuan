@@ -1,0 +1,14 @@
+{
+  "pluginTitle": "MemoFlow 渐进学习",
+  "openFlow": "打开 MemoFlow 渐进工作台",
+  "enrollReading": "加入渐进阅读队列 (Topic)",
+  "extractSelection": "原地摘录为渐进子节点 (Extract)",
+  "sendToAi": "发送当前内容给 AI 伴读 (Antigravity)",
+  "formulaCloze": "公式局部挖空制卡",
+  "imageCloze": "图片/PDF 区域遮挡制卡",
+  "dockTitle": "MemoFlow",
+  "enrolledMsg": "已加入渐进阅读队列（优先级 P${priority}）",
+  "extractedMsg": "已生成原地摘录并加入渐进队列",
+  "anchorCapturedMsg": "已同步当前阅读锚点给 Antigravity（含 ${images} 张插图/裁图）",
+  "noActiveBlock": "请先在思源文档中将光标放到目标段落或选中文字"
+}

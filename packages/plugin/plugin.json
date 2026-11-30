@@ -1,0 +1,58 @@
+{
+  "name": "memoflow-siyuan",
+  "author": "Lingfengalg",
+  "url": "https://github.com/Lingfengalg/MemoFlow-SiYuan",
+  "version": "0.1.0",
+  "minAppVersion": "3.1.0",
+  "kernels": [
+    "windows",
+    "linux",
+    "darwin",
+    "android",
+    "ios",
+    "docker",
+    "all"
+  ],
+  "backends": [
+    "windows",
+    "linux",
+    "darwin",
+    "android",
+    "ios",
+    "docker",
+    "all"
+  ],
+  "frontends": [
+    "desktop",
+    "mobile",
+    "browser-desktop",
+    "browser-mobile",
+    "desktop-window",
+    "all"
+  ],
+  "disabledInPublish": true,
+  "displayName": {
+    "default": "MemoFlow Incremental Reading",
+    "zh-CN": "MemoFlow 渐进学习工作台"
+  },
+  "description": {
+    "default": "Foliole-inspired incremental reading unified flow, FSRS-6 scheduling, formula & image cloze, Dive focus sessions, Luogu 04:00 heatmap, and Antigravity MCP AI companion.",
+    "zh-CN": "融合 Foliole 渐进阅读统一流、FSRS-6 间隔重复、公式与图片遮挡挖空、Dive 专题深潜、洛谷 04:00 热力图与 Antigravity 免截图 AI 伴读。"
+  },
+  "readme": {
+    "default": "README.md",
+    "zh-CN": "README.zh-CN.md"
+  },
+  "icon": "icon.png",
+  "preview": "preview.png",
+  "keywords": [
+    "incremental reading",
+    "渐进阅读",
+    "SuperMemo",
+    "Foliole",
+    "FSRS",
+    "闪卡",
+    "MCP",
+    "AI伴读"
+  ]
+}

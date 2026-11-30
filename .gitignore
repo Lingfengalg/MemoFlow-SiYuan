@@ -1,0 +1,12 @@
+node_modules/
+dist/
+dist-plugin/
+package.zip
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+!.env.example
+.siyuan-test-workspace/

@@ -1,0 +1,689 @@
+import { Dialog, showMessage } from 'siyuan';
+import {
+  formatIntervalShort,
+  getReadingIntervalGrowthFactor,
+  previewFsrsIntervals,
+  PUSH_QUEUE_PRIORITIES,
+  scheduleReadingAdvance,
+  wrapSelectionAsTextCloze,
+  type FsrsRatingValue,
+  type PushQueuePriority,
+  type ReviewSessionMode,
+} from '@memoflow-siyuan/core';
+import type { MemoFlowRepository } from '../repository.js';
+import { openFormulaClozeModal, openImageClozeModal } from './ClozeModal.js';
+import {
+  buildImageOcclusionElement,
+  escapeHtml,
+  renderFormulaClozeHtml,
+  renderMemoMarkdownHtml,
+} from './render-helpers.js';
+
+export interface FlowWorkspaceCallbacks {
+  onOpenBlock: (blockId: string) => void;
+  onStateChanged: () => void;
+}
+
+type WorkspaceView = 'flow' | 'drafts' | 'dives';
+
+export class FlowWorkspaceController {
+  private mode: ReviewSessionMode = 'recommended';
+  private activeDiveId: string | null = null;
+  private view: WorkspaceView = 'flow';
+  private revealed = false;
+  private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+
+  constructor(
+    private readonly container: HTMLElement,
+    private readonly repo: MemoFlowRepository,
+    private readonly callbacks: FlowWorkspaceCallbacks,
+  ) {}
+
+  public async mount(options?: { diveId?: string | null; view?: WorkspaceView }): Promise<void> {
+    if (options?.diveId !== undefined) this.activeDiveId = options.diveId;
+    if (options?.view) this.view = options.view;
+    await this.repo.load(true);
+    await this.repo.refreshDrafts();
+    this.bindKeyboard();
+    await this.render();
+  }
+
+  public destroy(): void {
+    if (this.keyHandler) {
+      window.removeEventListener('keydown', this.keyHandler);
+      this.keyHandler = null;
+    }
+  }
+
+  private bindKeyboard(): void {
+    if (this.keyHandler) window.removeEventListener('keydown', this.keyHandler);
+    this.keyHandler = (e: KeyboardEvent) => {
+      if (!this.container.isConnected || this.view !== 'flow') return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return;
+      }
+      const flow = this.repo.getUnifiedFlow({ mode: this.mode, diveId: this.activeDiveId });
+      const head = flow.queue[0];
+      if (!head) return;
+
+      if (head.stream === 'fsrs') {
+        if (e.code === 'Space' && !this.revealed) {
+          e.preventDefault();
+          this.revealed = true;
+          void this.render();
+        } else if (this.revealed && ['1', '2', '3', '4'].includes(e.key)) {
+          e.preventDefault();
+          void this.handleRate(head.blockId, Number(e.key) as FsrsRatingValue);
+        }
+      } else if (head.stream === 'reading' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void this.handleAdvanceReading(head.blockId);
+      }
+    };
+    window.addEventListener('keydown', this.keyHandler);
+  }
+
+  private async handleAdvanceReading(blockId: string): Promise<void> {
+    const updated = await this.repo.advanceReading(blockId);
+    this.revealed = false;
+    showMessage(`已推进阅读，下次重逢：${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后`);
+    this.callbacks.onStateChanged();
+    await this.render();
+  }
+
+  private async handleRate(blockId: string, rating: FsrsRatingValue): Promise<void> {
+    await this.repo.rateFsrsNode(blockId, rating);
+    this.revealed = false;
+    this.callbacks.onStateChanged();
+    await this.render();
+  }
+
+  public async render(): Promise<void> {
+    const flow = this.repo.getUnifiedFlow({ mode: this.mode, diveId: this.activeDiveId });
+    const pendingDrafts = this.repo.drafts.filter((d) => d.status === 'pending');
+    const dives = Object.values(this.repo.state.dives);
+
+    this.container.innerHTML = '';
+    const root = document.createElement('div');
+    root.className = 'mf-root';
+
+    // Header
+    const header = document.createElement('div');
+    header.className = 'mf-header';
+    header.innerHTML = `
+      <div class="mf-brand">
+        <span>MemoFlow</span>
+        <div class="mf-segmented" role="tablist">
+          <button class="mf-seg-btn ${this.view === 'flow' && this.mode === 'recommended' ? 'is-active' : ''}" data-mode="recommended">推荐混合 1:5</button>
+          <button class="mf-seg-btn ${this.view === 'flow' && this.mode === 'review-first' ? 'is-active' : ''}" data-mode="review-first">先清闪卡</button>
+          <button class="mf-seg-btn ${this.view === 'flow' && this.mode === 'reading-only' ? 'is-active' : ''}" data-mode="reading-only">纯渐进阅读</button>
+        </div>
+      </div>
+      <div class="mf-toolbar-right">
+        <select class="mf-select" id="mf-dive-select" title="选择 Dive 专题深潜范围">
+          <option value="">全部资料库</option>
+          ${dives
+            .map(
+              (d) =>
+                `<option value="${escapeHtml(d.id)}" ${this.activeDiveId === d.id ? 'selected' : ''}>Dive: ${escapeHtml(d.name)}</option>`,
+            )
+            .join('')}
+        </select>
+        <button class="mf-btn ${this.view === 'dives' ? 'mf-btn--primary' : ''}" id="mf-btn-dives" type="button">Dive 专题 (${dives.length})</button>
+        <button class="mf-btn ${this.view === 'drafts' ? 'mf-btn--primary' : ''}" id="mf-btn-drafts" type="button">AI 待审草稿 (${pendingDrafts.length})</button>
+        <button class="mf-btn" id="mf-btn-postpone" type="button">防崩盘顺延</button>
+      </div>
+    `;
+    root.appendChild(header);
+
+    header.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.mode = btn.dataset.mode as ReviewSessionMode;
+        this.view = 'flow';
+        this.revealed = false;
+        void this.render();
+      });
+    });
+
+    (header.querySelector('#mf-dive-select') as HTMLSelectElement).addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      this.activeDiveId = val || null;
+      this.view = 'flow';
+      this.revealed = false;
+      void this.render();
+    });
+
+    header.querySelector('#mf-btn-dives')!.addEventListener('click', () => {
+      this.view = this.view === 'dives' ? 'flow' : 'dives';
+      void this.render();
+    });
+
+    header.querySelector('#mf-btn-drafts')!.addEventListener('click', async () => {
+      await this.repo.refreshDrafts();
+      this.view = this.view === 'drafts' ? 'flow' : 'drafts';
+      void this.render();
+    });
+
+    header.querySelector('#mf-btn-postpone')!.addEventListener('click', () => this.openPostponeDialog());
+
+    const stage = document.createElement('div');
+    stage.className = 'mf-stage';
+    const inner = document.createElement('div');
+    inner.className = 'mf-container';
+    stage.appendChild(inner);
+    root.appendChild(stage);
+    this.container.appendChild(root);
+
+    if (this.view === 'drafts') {
+      this.renderDraftsView(inner, pendingDrafts);
+      return;
+    }
+    if (this.view === 'dives') {
+      await this.renderDivesView(inner);
+      return;
+    }
+
+    await this.renderFlowStage(inner, flow);
+  }
+
+  private async renderFlowStage(
+    container: HTMLElement,
+    flow: ReturnType<MemoFlowRepository['getUnifiedFlow']>,
+  ): Promise<void> {
+    const head = flow.queue[0];
+    if (!head) {
+      container.innerHTML = `
+        <div style="text-align:center;padding:48px 16px;">
+          <h2 class="mf-card-title">当前队列已清空</h2>
+          <p style="color:var(--b3-theme-on-surface);margin-bottom:16px;">
+            ${
+              flow.waitingShortTermCount > 0 && flow.nextShortTermDueAt
+                ? `还有 ${flow.waitingShortTermCount} 张短期学习卡将在 ${formatIntervalShort(flow.nextShortTermDueAt - Date.now())} 后到期。`
+                : '在任意思源文档/段落右键或点击面包屑「加入渐进阅读」，即可开始 Foliole 式渐进学习流。'
+            }
+          </p>
+          <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
+            <span class="mf-badge mf-tabular">阅读待推进 ${flow.stats.readingDue}</span>
+            <span class="mf-badge mf-tabular">闪卡待复习 ${flow.stats.fsrsDue}</span>
+            <span class="mf-badge mf-tabular">待审 AI 草稿 ${flow.stats.draftsCount}</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const node = head.node;
+    const isReading = head.stream === 'reading';
+
+    // Top metadata & Priority 0..9 quick strip
+    const metaRow = document.createElement('div');
+    metaRow.className = 'mf-meta-row';
+    const leftMeta = document.createElement('div');
+    leftMeta.style.display = 'flex';
+    leftMeta.style.alignItems = 'center';
+    leftMeta.style.gap = '8px';
+    leftMeta.style.flexWrap = 'wrap';
+
+    const streamBadge = document.createElement('span');
+    streamBadge.className = `mf-badge ${head.isAbsolutePriority ? 'mf-badge--abs' : ''}`;
+    streamBadge.textContent = isReading
+      ? node.kind === 'excerpt'
+        ? `渐进摘录 · 剩余 ${flow.queue.length}`
+        : `渐进阅读 · 剩余 ${flow.queue.length}`
+      : `FSRS-6 复习 (${node.clozeKind ?? 'qa'}) · 剩余 ${flow.queue.length}`;
+    leftMeta.appendChild(streamBadge);
+
+    if (head.isAbsolutePriority) {
+      const p0 = document.createElement('span');
+      p0.className = 'mf-badge mf-badge--abs';
+      p0.textContent = 'P0 绝对置顶';
+      leftMeta.appendChild(p0);
+    }
+
+    const prioStrip = document.createElement('div');
+    prioStrip.className = 'mf-prio-strip';
+    prioStrip.title = '优先级 0(绝对置顶) ~ 9(低优先，间隔倍率自动拉长)';
+    for (const p of PUSH_QUEUE_PRIORITIES) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `mf-prio-btn ${p === 0 ? 'is-p0' : ''} ${node.effectivePriority === p ? 'is-active' : ''}`;
+      b.textContent = String(p);
+      b.addEventListener('click', async () => {
+        await this.repo.setNodePriority(node.blockId, p);
+        showMessage(`已更新优先级为 P${p}（阅读间隔倍率 ${getReadingIntervalGrowthFactor(p)}x）`);
+        await this.render();
+      });
+      prioStrip.appendChild(b);
+    }
+    metaRow.appendChild(leftMeta);
+    metaRow.appendChild(prioStrip);
+    container.appendChild(metaRow);
+
+    const titleEl = document.createElement('h2');
+    titleEl.className = 'mf-card-title';
+    titleEl.textContent = node.title;
+    container.appendChild(titleEl);
+
+    if (isReading) {
+      const live = await this.repo.getLiveBlockContent(node.blockId);
+      const prose = document.createElement('div');
+      prose.className = 'mf-prose';
+      prose.innerHTML = renderMemoMarkdownHtml(live.markdown || '（该思源块正文为空，可点击下方按钮跳转原块编辑）');
+      container.appendChild(prose);
+
+      const nextPreview = scheduleReadingAdvance(node, Date.now(), this.repo.state.rules);
+      const bar = document.createElement('div');
+      bar.className = 'mf-action-bar';
+      bar.innerHTML = `
+        <button class="mf-btn mf-btn--primary" id="mf-act-next" type="button">
+          推进并排程下次 (${formatIntervalShort(nextPreview.intervalMs)} · ${nextPreview.growthFactor}x)
+        </button>
+        <button class="mf-btn" id="mf-act-extract" type="button">原地摘录 (Extract)</button>
+        <button class="mf-btn" id="mf-act-text-cloze" type="button">文本挖空制卡</button>
+        <button class="mf-btn" id="mf-act-formula-cloze" type="button">公式挖空</button>
+        <button class="mf-btn" id="mf-act-image-cloze" type="button">图片遮挡</button>
+        <button class="mf-btn" id="mf-act-ai" type="button">发给 AI 伴读</button>
+        <button class="mf-btn" id="mf-act-jump" type="button">打开原思源块</button>
+        <button class="mf-btn mf-btn--danger" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>
+        <button class="mf-btn" id="mf-act-sleep" type="button">休眠此文档分支</button>
+      `;
+      container.appendChild(bar);
+
+      const getSelectedOrFull = (): string => {
+        const sel = window.getSelection()?.toString().trim();
+        return sel || live.markdown;
+      };
+
+      bar.querySelector('#mf-act-next')!.addEventListener('click', () => void this.handleAdvanceReading(node.blockId));
+
+      bar.querySelector('#mf-act-extract')!.addEventListener('click', () => {
+        const quote = getSelectedOrFull();
+        this.openQuickExtractDialog(node.blockId, quote, node.effectivePriority);
+      });
+
+      bar.querySelector('#mf-act-text-cloze')!.addEventListener('click', () => {
+        this.openQuickTextClozeDialog(node.blockId, live.markdown, window.getSelection()?.toString().trim() || '', node.effectivePriority);
+      });
+
+      bar.querySelector('#mf-act-formula-cloze')!.addEventListener('click', () => {
+        const mathMatch = live.markdown.match(/\$\$([\s\S]+?)\$\$|\$([^\n$]+?)\$/);
+        openFormulaClozeModal({
+          repo: this.repo,
+          sourceBlockId: node.blockId,
+          initialLatex: mathMatch?.[1] || mathMatch?.[2] || undefined,
+          defaultPriority: node.effectivePriority,
+          onCreated: () => {
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
+      });
+
+      bar.querySelector('#mf-act-image-cloze')!.addEventListener('click', () => {
+        openImageClozeModal({
+          repo: this.repo,
+          sourceBlockId: node.blockId,
+          assetPaths: live.images,
+          defaultPriority: node.effectivePriority,
+          onCreated: () => {
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
+      });
+
+      bar.querySelector('#mf-act-ai')!.addEventListener('click', async () => {
+        const anchor = await this.repo.captureReadingAnchor(node.blockId, {
+          selectedText: getSelectedOrFull(),
+        });
+        showMessage(`已同步给 Antigravity 伴读（含 ${anchor.assetImages.length} 张插图/裁图）`);
+        this.callbacks.onStateChanged();
+      });
+
+      bar.querySelector('#mf-act-jump')!.addEventListener('click', () => this.callbacks.onOpenBlock(node.blockId));
+
+      bar.querySelector('#mf-act-dismiss')!.addEventListener('click', async () => {
+        await this.repo.dismissNode(node.blockId);
+        showMessage('已标记消化退出队列（思源原笔记与子摘录完整保留）');
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+
+      bar.querySelector('#mf-act-sleep')!.addEventListener('click', async () => {
+        await this.repo.toggleInactiveBranch(node.rootDocId);
+        showMessage('已将整篇文档分支设为休眠（不删除任何资料）');
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+    } else {
+      // FSRS Card rendering (QA / Text Cloze / Formula Cloze / Image Occlusion)
+      const group = node.clozeGroup ?? 1;
+      if (node.clozeKind === 'formula' && node.formulaCloze) {
+        const fStage = document.createElement('div');
+        fStage.className = 'mf-formula-stage';
+        fStage.innerHTML = renderFormulaClozeHtml(node.formulaCloze, group, this.revealed);
+        container.appendChild(fStage);
+      } else if (node.clozeKind === 'image' && node.imageCloze) {
+        const imgBox = document.createElement('div');
+        imgBox.style.textAlign = 'center';
+        imgBox.appendChild(buildImageOcclusionElement(node.imageCloze, group, this.revealed));
+        container.appendChild(imgBox);
+      } else {
+        const front = document.createElement('div');
+        front.className = 'mf-prose';
+        front.innerHTML = renderMemoMarkdownHtml(node.frontMd || node.title, {
+          clozeGroup: node.clozeKind === 'text' ? group : undefined,
+          revealCloze: this.revealed,
+        });
+        container.appendChild(front);
+      }
+
+      if (this.revealed && node.backMd) {
+        const ans = document.createElement('div');
+        ans.className = 'mf-answer-box';
+        ans.innerHTML = renderMemoMarkdownHtml(node.backMd);
+        container.appendChild(ans);
+      }
+
+      if (!this.revealed) {
+        const revealBar = document.createElement('div');
+        revealBar.className = 'mf-action-bar';
+        revealBar.innerHTML = `
+          <button class="mf-btn mf-btn--primary" id="mf-reveal-btn" type="button">显示答案 (Space)</button>
+          <button class="mf-btn" id="mf-card-ai" type="button">发给 AI 讲解</button>
+          <button class="mf-btn" id="mf-card-jump" type="button">打开原思源块</button>
+        `;
+        container.appendChild(revealBar);
+        revealBar.querySelector('#mf-reveal-btn')!.addEventListener('click', () => {
+          this.revealed = true;
+          void this.render();
+        });
+        revealBar.querySelector('#mf-card-ai')!.addEventListener('click', async () => {
+          await this.repo.captureReadingAnchor(node.sourceAnchor?.blockId || node.blockId, {
+            selectedText: node.frontMd || node.title,
+          });
+          showMessage('已将此卡片上下文发送给 Antigravity 伴读');
+        });
+        revealBar.querySelector('#mf-card-jump')!.addEventListener('click', () =>
+          this.callbacks.onOpenBlock(node.sourceAnchor?.blockId || node.blockId),
+        );
+      } else {
+        const previews = previewFsrsIntervals(node.fsrs, Date.now());
+        const grid = document.createElement('div');
+        grid.className = 'mf-fsrs-grid';
+        const labels: Array<{ rating: FsrsRatingValue; title: string; key: string }> = [
+          { rating: 1, title: '重来 Again', key: '1' },
+          { rating: 2, title: '困难 Hard', key: '2' },
+          { rating: 3, title: '良好 Good', key: '3' },
+          { rating: 4, title: '简单 Easy', key: '4' },
+        ];
+        for (const item of labels) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'mf-fsrs-btn';
+          btn.innerHTML = `<strong>[${item.key}] ${item.title}</strong><span class="mf-tabular">${previews[item.rating].label}</span>`;
+          btn.addEventListener('click', () => void this.handleRate(node.blockId, item.rating));
+          grid.appendChild(btn);
+        }
+        container.appendChild(grid);
+      }
+    }
+  }
+
+  private renderDraftsView(
+    container: HTMLElement,
+    drafts: MemoFlowRepository['drafts'],
+  ): void {
+    const heading = document.createElement('h2');
+    heading.className = 'mf-card-title';
+    heading.textContent = `AI 伴读待审闪卡草稿（${drafts.length}）`;
+    container.appendChild(heading);
+
+    if (drafts.length === 0) {
+      const p = document.createElement('p');
+      p.style.color = 'var(--b3-theme-on-surface)';
+      p.textContent = '暂无待审草稿。在阅读笔记或 PDF 时点击「发给 AI 伴读」，让 Antigravity 讲解并提议制卡后，草稿会出现在这里等待你的最终审核。';
+      container.appendChild(p);
+      return;
+    }
+
+    for (const d of drafts) {
+      const card = document.createElement('div');
+      card.className = 'mf-draft-card';
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <strong>${escapeHtml(d.title)}</strong>
+          <span class="mf-badge">${escapeHtml(d.clozeKind)} · P${d.priority}</span>
+        </div>
+        <div class="mf-prose" style="margin-bottom:8px;">${renderMemoMarkdownHtml(d.frontMd)}</div>
+        ${d.backMd ? `<div class="mf-answer-box" style="margin-top:0;margin-bottom:10px;">${renderMemoMarkdownHtml(d.backMd)}</div>` : ''}
+        ${d.aiNote ? `<div style="font-size:12px;color:var(--b3-theme-on-surface);margin-bottom:10px;">AI 备注：${escapeHtml(d.aiNote)}</div>` : ''}
+        <div style="display:flex;gap:8px;">
+          <button class="mf-btn mf-btn--primary" data-approve="${escapeHtml(d.id)}" type="button">批准并写入思源 + FSRS 队列</button>
+          <button class="mf-btn mf-btn--danger" data-discard="${escapeHtml(d.id)}" type="button">丢弃草稿</button>
+        </div>
+      `;
+      card.querySelector('[data-approve]')!.addEventListener('click', async () => {
+        await this.repo.approveDraft(d.id);
+        showMessage(`草稿「${d.title}」已写入思源并加入 FSRS-6 复习队列`);
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+      card.querySelector('[data-discard]')!.addEventListener('click', async () => {
+        await this.repo.discardDraft(d.id);
+        showMessage('已丢弃草稿');
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+      container.appendChild(card);
+    }
+  }
+
+  private async renderDivesView(container: HTMLElement): Promise<void> {
+    const heading = document.createElement('h2');
+    heading.className = 'mf-card-title';
+    heading.textContent = 'Dive 专题深潜（虚拟合集，不移动原笔记）';
+    container.appendChild(heading);
+
+    const notebooks = await this.repo.api.listNotebooks().catch(() => []);
+    const form = document.createElement('div');
+    form.className = 'mf-draft-card';
+    form.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <input id="mf-new-dive-name" class="mf-input" placeholder="新 Dive 专题名（例如：今晚攻坚 · 奇异值分解）" />
+        <select id="mf-new-dive-nb" class="mf-select" multiple size="4">
+          ${notebooks.map((n) => `<option value="${escapeHtml(n.id)}">笔记本：${escapeHtml(n.name)}</option>`).join('')}
+        </select>
+        <input id="mf-new-dive-extra" class="mf-input" placeholder="可选：额外包含的思源文档/块 ID（逗号分隔）" />
+        <div>
+          <button id="mf-create-dive-btn" class="mf-btn mf-btn--primary" type="button">创建 Dive 专题</button>
+        </div>
+      </div>
+    `;
+    container.appendChild(form);
+
+    form.querySelector('#mf-create-dive-btn')!.addEventListener('click', async () => {
+      const name = (form.querySelector('#mf-new-dive-name') as HTMLInputElement).value.trim();
+      const nbSel = form.querySelector('#mf-new-dive-nb') as HTMLSelectElement;
+      const extra = (form.querySelector('#mf-new-dive-extra') as HTMLInputElement).value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const selectedNbs = [...nbSel.selectedOptions].map((o) => o.value);
+      const sources = [...selectedNbs, ...extra];
+      if (!name || sources.length === 0) {
+        showMessage('请填写专题名并至少选择一个笔记本或文档 ID', 3000, 'error');
+        return;
+      }
+      const dive = await this.repo.createDive(name, sources);
+      this.activeDiveId = dive.id;
+      this.view = 'flow';
+      showMessage(`已创建 Dive「${dive.name}」并切换为专题深潜流`);
+      await this.render();
+    });
+
+    for (const d of Object.values(this.repo.state.dives)) {
+      const item = document.createElement('div');
+      item.className = 'mf-dive-item';
+      item.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div>
+            <strong>${escapeHtml(d.name)}</strong>
+            <div style="font-size:12px;color:var(--b3-theme-on-surface);">包含 ${d.sourceIds.length} 个来源节点</div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="mf-btn mf-btn--primary" data-enter-dive="${escapeHtml(d.id)}" type="button">进入 Dive Flow</button>
+            <button class="mf-btn mf-btn--danger" data-del-dive="${escapeHtml(d.id)}" type="button">删除</button>
+          </div>
+        </div>
+      `;
+      item.querySelector('[data-enter-dive]')!.addEventListener('click', () => {
+        this.activeDiveId = d.id;
+        this.view = 'flow';
+        void this.render();
+      });
+      item.querySelector('[data-del-dive]')!.addEventListener('click', async () => {
+        await this.repo.deleteDive(d.id);
+        if (this.activeDiveId === d.id) this.activeDiveId = null;
+        await this.render();
+      });
+      container.appendChild(item);
+    }
+  }
+
+  private openQuickExtractDialog(sourceBlockId: string, initialText: string, priority: PushQueuePriority): void {
+    const dialog = new Dialog({
+      title: '原地摘录为渐进子节点（Extract）',
+      content: `<div style="padding:16px;display:flex;flex-direction:column;gap:10px;">
+        <input id="mf-ex-title" class="mf-input" placeholder="摘录标题（可选）" />
+        <textarea id="mf-ex-text" class="mf-textarea"></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button id="mf-ex-cancel" class="mf-btn" type="button">取消</button>
+          <button id="mf-ex-ok" class="mf-btn mf-btn--primary" type="button">写入思源并入队 (继承 P${priority})</button>
+        </div>
+      </div>`,
+      width: '560px',
+    });
+    const textEl = dialog.element.querySelector('#mf-ex-text') as HTMLTextAreaElement;
+    const titleEl = dialog.element.querySelector('#mf-ex-title') as HTMLInputElement;
+    textEl.value = initialText;
+    dialog.element.querySelector('#mf-ex-cancel')!.addEventListener('click', () => dialog.destroy());
+    dialog.element.querySelector('#mf-ex-ok')!.addEventListener('click', async () => {
+      try {
+        await this.repo.extractFromBlock(sourceBlockId, textEl.value, { title: titleEl.value });
+        showMessage('已生成原地摘录并加入渐进队列');
+        dialog.destroy();
+        this.callbacks.onStateChanged();
+        await this.render();
+      } catch (err) {
+        showMessage(err instanceof Error ? err.message : String(err), 3000, 'error');
+      }
+    });
+  }
+
+  private openQuickTextClozeDialog(
+    sourceBlockId: string,
+    fullMarkdown: string,
+    selectedText: string,
+    priority: PushQueuePriority,
+  ): void {
+    const initialFront =
+      selectedText && fullMarkdown.includes(selectedText)
+        ? wrapSelectionAsTextCloze(
+            fullMarkdown,
+            fullMarkdown.indexOf(selectedText),
+            fullMarkdown.indexOf(selectedText) + selectedText.length,
+            1,
+          )
+        : fullMarkdown;
+
+    const dialog = new Dialog({
+      title: '文本挖空制卡（Text Cloze）',
+      content: `<div style="padding:16px;display:flex;flex-direction:column;gap:10px;">
+        <input id="mf-tc-title" class="mf-input" placeholder="卡片标题" value="${escapeHtml(selectedText.slice(0, 32) || '文本挖空卡')}" />
+        <div style="font-size:12px;color:var(--b3-theme-on-surface);">语法：使用 {{c1::答案}} 或 {{c1::答案::提示}} 标记挖空</div>
+        <textarea id="mf-tc-front" class="mf-textarea"></textarea>
+        <textarea id="mf-tc-back" class="mf-textarea" style="min-height:54px;" placeholder="补充解析（可选）"></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button id="mf-tc-cancel" class="mf-btn" type="button">取消</button>
+          <button id="mf-tc-ok" class="mf-btn mf-btn--primary" type="button">创建挖空 FSRS 卡</button>
+        </div>
+      </div>`,
+      width: '600px',
+    });
+    const titleEl = dialog.element.querySelector('#mf-tc-title') as HTMLInputElement;
+    const frontEl = dialog.element.querySelector('#mf-tc-front') as HTMLTextAreaElement;
+    const backEl = dialog.element.querySelector('#mf-tc-back') as HTMLTextAreaElement;
+    frontEl.value = initialFront;
+
+    dialog.element.querySelector('#mf-tc-cancel')!.addEventListener('click', () => dialog.destroy());
+    dialog.element.querySelector('#mf-tc-ok')!.addEventListener('click', async () => {
+      try {
+        await this.repo.createClozeCard(sourceBlockId, {
+          title: titleEl.value,
+          clozeKind: frontEl.value.includes('{{c') ? 'text' : 'qa',
+          frontMd: frontEl.value,
+          backMd: backEl.value,
+          priority,
+        });
+        showMessage('已创建 FSRS-6 卡片并写入思源');
+        dialog.destroy();
+        this.callbacks.onStateChanged();
+        await this.render();
+      } catch (err) {
+        showMessage(err instanceof Error ? err.message : String(err), 3000, 'error');
+      }
+    });
+  }
+
+  private openPostponeDialog(): void {
+    const plan = this.repo.previewGentlePostpone();
+    const canUndo = Boolean(this.repo.state.lastPostponeUndo);
+    const dialog = new Dialog({
+      title: '防崩盘温柔顺延（Gentle Postpone）',
+      content: `<div style="padding:16px;display:flex;flex-direction:column;gap:12px;">
+        <p style="margin:0;">
+          将自动保护 <strong>${plan.protectedCount}</strong> 条高优先级（P0~P2）与短期学习步节点；
+          平滑顺延 <strong>${plan.changes.length}</strong> 条低优先级逾期积压项（不改写 FSRS 基础记忆模型）。
+        </p>
+        <div style="max-height:200px;overflow-y:auto;font-size:12px;border:1px solid var(--b3-border-color);border-radius:8px;padding:8px;">
+          ${
+            plan.changes.length === 0
+              ? '当前无低优先级积压项需要顺延。'
+              : plan.changes
+                  .slice(0, 20)
+                  .map((c) => `<div>P${c.priority} · ${escapeHtml(c.title)} → 顺延 +${c.shiftDays} 天</div>`)
+                  .join('')
+          }
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div>
+            ${canUndo ? '<button id="mf-pp-undo" class="mf-btn" type="button">撤销上次顺延</button>' : ''}
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button id="mf-pp-cancel" class="mf-btn" type="button">关闭</button>
+            <button id="mf-pp-apply" class="mf-btn mf-btn--primary" type="button" ${plan.changes.length === 0 ? 'disabled' : ''}>应用顺延</button>
+          </div>
+        </div>
+      </div>`,
+      width: '540px',
+    });
+
+    dialog.element.querySelector('#mf-pp-cancel')!.addEventListener('click', () => dialog.destroy());
+    dialog.element.querySelector('#mf-pp-apply')!.addEventListener('click', async () => {
+      const res = await this.repo.applyGentlePostpone();
+      showMessage(`已温柔顺延 ${res.appliedCount} 条低优先级积压项（可随时撤销）`);
+      dialog.destroy();
+      this.callbacks.onStateChanged();
+      await this.render();
+    });
+    dialog.element.querySelector('#mf-pp-undo')?.addEventListener('click', async () => {
+      const restored = await this.repo.undoLastPostpone();
+      showMessage(`已撤销顺延，恢复 ${restored} 条节点到期日`);
+      dialog.destroy();
+      this.callbacks.onStateChanged();
+      await this.render();
+    });
+  }
+}

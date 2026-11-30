@@ -1,0 +1,59 @@
+name: Release SiYuan Plugin & MCP Bridge
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    name: Build & Publish package.zip + MCP Bridge
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install, test, and build all bundles
+        run: |
+          npm install
+          npm run build
+          npm test
+
+      - name: Stage release artifacts
+        run: |
+          mkdir -p release-artifacts
+          # Official SiYuan Bazaar requires exact filename 'package.zip'
+          cp packages/plugin/package.zip release-artifacts/package.zip
+          (cd packages/mcp-bridge/dist-plugin && zip -r "../../../release-artifacts/memoflow-siyuan-mcp-${RELEASE_TAG}.zip" .)
+          cd release-artifacts && sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: MemoFlow for SiYuan ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          body: |
+            ## MemoFlow for SiYuan ${{ env.RELEASE_TAG }}
+
+            - **`package.zip`**：思源笔记官方集市标准插件包（解压到工作空间 `data/plugins/memoflow-siyuan/` 即可启用，支持 Windows / Linux / macOS / Android / iOS / Docker 思源客户端）
+            - **`memoflow-siyuan-mcp-${{ env.RELEASE_TAG }}.zip`**：Antigravity 免截图 AI 伴读 MCP 插件包
+          files: |
+            release-artifacts/*

@@ -1,0 +1,29 @@
+{
+  "name": "memoflow-siyuan",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Foliole-inspired incremental reading, FSRS-6 unified flow, formula/image cloze, Luogu 04:00 heatmap, and Antigravity MCP AI companion for SiYuan Note.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:core": "npm --workspace @memoflow-siyuan/core run build",
+    "build:plugin": "npm --workspace @memoflow-siyuan/plugin run build",
+    "build:mcp": "npm --workspace @memoflow-siyuan/mcp-bridge run build",
+    "build": "npm run build:core && npm run build:plugin && npm run build:mcp",
+    "test:core": "npm --workspace @memoflow-siyuan/core run test",
+    "test:mcp": "npm --workspace @memoflow-siyuan/mcp-bridge run test",
+    "test": "npm run build:core && npm run test:core && npm run build:mcp && npm run test:mcp",
+    "install:siyuan": "npm run build:plugin && node scripts/install-to-siyuan.mjs",
+    "verify:siyuan": "node scripts/verify-real-siyuan.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  }
+}
