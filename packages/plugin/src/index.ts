@@ -18,6 +18,11 @@ import 'katex/dist/katex.min.css';
 import './ui/styles.css';
 import { SiYuanKernelClient } from './siyuan-api.js';
 import { MemoFlowRepository } from './repository.js';
+import {
+  captureAndUploadPdfPageForAi,
+  findOpenNativePdfContext,
+  resolvePdfAssetForOuterElement,
+} from './native-pdf-helper.js';
 import { FlowWorkspaceController } from './ui/FlowWorkspace.js';
 import { DockPanelController } from './ui/DockPanel.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ui/ClozeModal.js';
@@ -49,6 +54,8 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
   private flowControllers = new Set<FlowWorkspaceController>();
   private autoTrackTimer: number | null = null;
   private autoSweepTimer: number | null = null;
+  private pdfObserver: MutationObserver | null = null;
+  private pdfScanTimer: number | null = null;
   private lastTrackedSignature = '';
 
   private scheduleAutoTrack = () => {
@@ -242,18 +249,58 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
         }
       },
     });
+    const rawAnnoId = rawId.includes('.pdf/') ? rawId.slice(rawId.indexOf('.pdf/') + 5) : '';
+    const askAiOnPdfRef = async (summarizeCards: boolean) => {
+      let page = 1;
+      let rect: [number, number, number, number] | null = null;
+      if (pdfAsset && rawAnnoId) {
+        const annos = await this.repo.api.getFileAnnotations(pdfAsset).catch(() => []);
+        const hit = annos.find((a) => a.id === rawAnnoId);
+        if (hit) {
+          page = hit.page;
+          if (hit.isRect && hit.rect) rect = hit.rect;
+        }
+      }
+      let pageImg: string | null = null;
+      let cropImg: string | null = null;
+      if (pdfAsset) {
+        const cap = await captureAndUploadPdfPageForAi(this.repo, {
+          pdfAsset,
+          pageNumber: page,
+          pdfRect: rect,
+        }).catch(() => null);
+        if (cap) {
+          pageImg = cap.fullPageAsset;
+          cropImg = cap.cropAsset;
+        }
+      }
+      const cardClause = summarizeCards
+        ? '，**同时直接针对我的这个困惑调用 propose_draft_cards 总结提炼 2~4 张高质量原子闪卡送到我的 MemoFlow 草稿箱**'
+        : '';
+      const q = `请重点详细讲解我在 PDF 第 ${page} 页标注的这部分内容（已附高清页图${cropImg ? '与标注区域特写' : ''}），用通俗直觉+公式拆解帮我彻底理解并调用 publish_ai_explanation 写回思源${cardClause}：\n\n${refText || fullText}`;
+      openAiExplanationModal({
+        repo: this.repo,
+        sourceBlockId: hostBlockId,
+        pdfAsset,
+        pdfPage: page,
+        initialPageImageAsset: pageImg,
+        extraImageAssets: cropImg ? [cropImg] : [],
+        initialSelectedText: fullText,
+        initialQuestion: q,
+        autoRequestOnOpen: true,
+        onMutated: () => void this.refreshAllViews(),
+      });
+    };
+
     detail.menu.addItem({
       icon: 'iconMemoFlow',
-      label: 'MemoFlow：🤖 让 AI 深度精讲此标注',
-      click: () => {
-        openAiExplanationModal({
-          repo: this.repo,
-          sourceBlockId: hostBlockId,
-          pdfAsset,
-          autoRequestOnOpen: true,
-          onMutated: () => void this.refreshAllViews(),
-        });
-      },
+      label: 'MemoFlow：🤖 让 AI 深度精讲此标注（附高清原图）',
+      click: () => void askAiOnPdfRef(false),
+    });
+    detail.menu.addItem({
+      icon: 'iconMemoFlow',
+      label: 'MemoFlow：🪄 让 AI 解惑并直接总结成闪卡',
+      click: () => void askAiOnPdfRef(true),
     });
   };
 
@@ -411,10 +458,19 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     this.eventBus.on('click-blockicon', this.onBlockIconClick);
     this.eventBus.on('click-editortitleicon', this.onEditorTitleIconClick);
     this.eventBus.on('open-menu-fileannotationref', this.onFileAnnotationRefMenu);
+    this.eventBus.on('open-asset', this.scheduleNativePdfToolbarScan);
+    this.eventBus.on('click-pdf', this.scheduleNativePdfToolbarScan);
     this.eventBus.on('switch-protyle', this.onProtyleActivity);
     this.eventBus.on('loaded-protyle-static', this.onProtyleActivity);
     document.addEventListener('pointerup', this.onDocumentPointerOrKey, true);
     document.addEventListener('keyup', this.onDocumentPointerOrKey, true);
+
+    // 6b. Watch SiYuan native PDF viewers (.pdf__outer) and inject 1-click AI Explain & Summarize-to-Cards buttons!
+    if (typeof MutationObserver !== 'undefined') {
+      this.pdfObserver = new MutationObserver(() => this.scheduleNativePdfToolbarScan());
+      this.pdfObserver.observe(document.body, { childList: true, subtree: true });
+      this.scheduleNativePdfToolbarScan();
+    }
 
     // 7. Automatic background sweep (auto-enroll watched notebooks + daily auto-postpone)
     window.setTimeout(() => void this.runBackgroundSweep(true), 3000);
@@ -425,16 +481,21 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     this.eventBus.off('click-blockicon', this.onBlockIconClick);
     this.eventBus.off('click-editortitleicon', this.onEditorTitleIconClick);
     this.eventBus.off('open-menu-fileannotationref', this.onFileAnnotationRefMenu);
+    this.eventBus.off('open-asset', this.scheduleNativePdfToolbarScan);
+    this.eventBus.off('click-pdf', this.scheduleNativePdfToolbarScan);
     this.eventBus.off('switch-protyle', this.onProtyleActivity);
     this.eventBus.off('loaded-protyle-static', this.onProtyleActivity);
     document.removeEventListener('pointerup', this.onDocumentPointerOrKey, true);
     document.removeEventListener('keyup', this.onDocumentPointerOrKey, true);
     if (this.autoTrackTimer !== null) window.clearTimeout(this.autoTrackTimer);
     if (this.autoSweepTimer !== null) window.clearInterval(this.autoSweepTimer);
+    if (this.pdfScanTimer !== null) window.clearTimeout(this.pdfScanTimer);
+    this.pdfObserver?.disconnect();
+    this.pdfObserver = null;
     this.dockController?.destroy();
     for (const c of this.flowControllers) c.destroy();
     this.flowControllers.clear();
-    document.querySelectorAll('[data-mf-native-bar="1"]').forEach((el) => el.remove());
+    document.querySelectorAll('[data-mf-native-bar="1"], [data-mf-pdf-tools="1"], [data-mf-pdf-util-ai="1"]').forEach((el) => el.remove());
   }
 
   private getActiveRootDocId(): string | null {
@@ -776,6 +837,154 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     }
   }
 
+  private scheduleNativePdfToolbarScan = () => {
+    if (this.pdfScanTimer !== null) return;
+    this.pdfScanTimer = window.setTimeout(() => {
+      this.pdfScanTimer = null;
+      this.injectNativePdfViewerTools();
+    }, 220);
+  };
+
+  /**
+   * Injects 1-click MemoFlow AI buttons DIRECTLY into SiYuan's built-in native PDF viewer toolbar
+   * AND into the floating PDF annotation popup (`.pdf__util`), so users reading/annotating in native PDF
+   * can ask AI to explain the exact current page OR summarize their confusion straight into FSRS cards!
+   */
+  private injectNativePdfViewerTools(): void {
+    document.querySelectorAll<HTMLElement>('.pdf__outer').forEach((outerEl) => {
+      const toolbar = outerEl.querySelector<HTMLElement>('#toolbarViewer');
+      if (toolbar && !toolbar.querySelector('[data-mf-pdf-tools="1"]')) {
+        const group = document.createElement('div');
+        group.dataset.mfPdfTools = '1';
+        group.className = 'mf-pdf-native-group';
+        group.innerHTML = `
+          <button class="mf-pdf-native-btn mf-pdf-native-btn--primary" data-mf-npdf="explain" title="一键捕获当前 PDF 页面（及你刚框选/高亮的标注）发给 AI 做最详细讲解，并支持划选制卡" type="button">🤖 AI精讲此页</button>
+          <button class="mf-pdf-native-btn" data-mf-npdf="cards" title="把当前页/刚标的困惑直接发给 AI，讲透并由 AI 总结生成 FSRS 闪卡" type="button">🪄 困惑转AI制卡</button>
+          <button class="mf-pdf-native-btn" data-mf-npdf="annos" title="查看并一键同步本 PDF 的所有思源原生高亮/矩形标注" type="button">📌 标注</button>
+        `;
+
+        const spacer = toolbar.querySelector('.fn__flex-1');
+        if (spacer) {
+          toolbar.insertBefore(group, spacer);
+        } else {
+          toolbar.appendChild(group);
+        }
+
+        group.querySelector<HTMLButtonElement>('[data-mf-npdf="explain"]')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          void this.handleNativePdfAiAction(outerEl, 'explain', ev.currentTarget as HTMLButtonElement);
+        });
+        group.querySelector<HTMLButtonElement>('[data-mf-npdf="cards"]')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          void this.handleNativePdfAiAction(outerEl, 'cards', ev.currentTarget as HTMLButtonElement);
+        });
+        group.querySelector<HTMLButtonElement>('[data-mf-npdf="annos"]')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          void this.handleNativePdfOpenAnnotations(outerEl);
+        });
+      }
+
+      // Also add a 1-click "🤖 问AI/总结卡" action directly inside SiYuan's floating PDF annotation popup!
+      const utilPopup = outerEl.querySelector<HTMLElement>('.pdf__util');
+      if (utilPopup && !utilPopup.querySelector('[data-mf-pdf-util-ai="1"]')) {
+        const aiBtn = document.createElement('button');
+        aiBtn.type = 'button';
+        aiBtn.dataset.mfPdfUtilAi = '1';
+        aiBtn.className = 'mf-pdf-native-btn mf-pdf-native-btn--primary';
+        aiBtn.style.margin = '4px 6px 2px';
+        aiBtn.style.width = 'calc(100% - 12px)';
+        aiBtn.style.justifyContent = 'center';
+        aiBtn.textContent = '🤖 问AI讲透并总结成卡';
+        aiBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          void this.handleNativePdfAiAction(outerEl, 'cards', aiBtn);
+        });
+        utilPopup.appendChild(aiBtn);
+      }
+    });
+  }
+
+  private async resolveContextForNativePdf(outerEl: HTMLElement): Promise<{
+    pdfAsset: string | null;
+    sourceBlockId: string | null;
+    title: string;
+  }> {
+    await this.repo.load();
+    const pdfAsset = resolvePdfAssetForOuterElement(outerEl) ?? findOpenNativePdfContext()?.pdfAsset ?? null;
+    const matchedNode = pdfAsset ? this.repo.findNodeByPdfAsset(pdfAsset) : null;
+    const fallbackDocId = this.getActiveRootDocId() || this.getCurrentCursorBlockId();
+    const sourceBlockId = matchedNode?.blockId || fallbackDocId || null;
+    const title =
+      matchedNode?.title ||
+      (sourceBlockId ? this.repo.state.nodes[sourceBlockId]?.title : null) ||
+      pdfAsset?.split('/').pop()?.replace(/\.pdf$/i, '') ||
+      '当前 PDF 页面';
+    return { pdfAsset, sourceBlockId, title };
+  }
+
+  private async handleNativePdfOpenAnnotations(outerEl: HTMLElement): Promise<void> {
+    const { pdfAsset, sourceBlockId } = await this.resolveContextForNativePdf(outerEl);
+    if (!sourceBlockId) {
+      showMessage('请先在左侧打开一篇思源笔记文档（或通过大 PDF 拆章导入），再同步 PDF 标注', 3500, 'error');
+      return;
+    }
+    this.openPdfAnnotationsForBlock(sourceBlockId, pdfAsset);
+  }
+
+  private async handleNativePdfAiAction(
+    outerEl: HTMLElement,
+    mode: 'explain' | 'cards',
+    triggerBtn?: HTMLButtonElement,
+  ): Promise<void> {
+    const origText = triggerBtn?.textContent ?? '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '捕获此页…';
+    }
+    try {
+      const { pdfAsset, sourceBlockId, title } = await this.resolveContextForNativePdf(outerEl);
+      if (!pdfAsset) {
+        showMessage('未能识别当前原生 PDF 路径，请稍候加载完成后重试', 3200, 'error');
+        return;
+      }
+      const targetBlockId = sourceBlockId || this.getActiveRootDocId() || pdfAsset;
+      const cap = await captureAndUploadPdfPageForAi(this.repo, {
+        pdfAsset,
+        nativeOuterEl: outerEl,
+      });
+
+      const hasFocus = Boolean(cap.selectedText || cap.cropAsset);
+      const cardClause =
+        mode === 'cards'
+          ? '，**并且请直接针对我在这一页最容易困惑/卡壳的核心点调用 propose_draft_cards 总结提炼 2~5 张高质量原子闪卡（问答卡 / {{c1::...}} 挖空卡 / 公式挖空卡）送到我的 MemoFlow 草稿箱**'
+          : '';
+      const question = hasFocus
+        ? `我在读《${title}》PDF 第 ${cap.pageNumber} 页时对刚标注/选中的这处内容感到困惑（已附${cap.cropAsset ? '标注框高清特写 + ' : ''}完整第 ${cap.pageNumber} 页高清截图）。请先用通俗直觉+公式逐项拆解+具体例子帮我彻底讲透并调用 publish_ai_explanation 写回思源${cardClause}：\n\n${cap.selectedText || '（见附带的高清标注框特写图）'}`
+        : `我在思源原生 PDF 里读到《${title}》第 ${cap.pageNumber} 页觉得比较难懂（已附完整第 ${cap.pageNumber} 页高清截图）。请对这一页的全部内容做最详细的逐段逐公式深度精讲并调用 publish_ai_explanation 写回思源${cardClause}。`;
+
+      openAiExplanationModal({
+        repo: this.repo,
+        sourceBlockId: targetBlockId,
+        pdfAsset: cap.pdfAsset,
+        pdfPage: cap.pageNumber,
+        initialPageImageAsset: cap.fullPageAsset,
+        extraImageAssets: cap.cropAsset ? [cap.cropAsset] : [],
+        initialSelectedText: cap.selectedText || cap.pageText || `PDF 第 ${cap.pageNumber} 页`,
+        initialQuestion: question,
+        autoRequestOnOpen: true,
+        onMutated: () => void this.refreshAllViews(),
+      });
+    } catch (err) {
+      showMessage(`捕获当前 PDF 页失败：${err instanceof Error ? err.message : String(err)}`, 4000, 'error');
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
+    }
+  }
+
   private openPdfAnnotationsForBlock(blockId: string, pdfAsset?: string | null): void {
     openPdfAnnotationsModal({
       repo: this.repo,
@@ -793,11 +1002,13 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       return;
     }
     const node = this.repo.state.nodes[targetId];
+    const pdfAsset = node?.sourceAnchor?.pdfAsset ?? null;
+    const openNativePdf = pdfAsset ? findOpenNativePdfContext(pdfAsset) : findOpenNativePdfContext();
     openAiExplanationModal({
       repo: this.repo,
       sourceBlockId: targetId,
-      pdfAsset: node?.sourceAnchor?.pdfAsset ?? null,
-      pdfPage: node?.sourceAnchor?.pdfPage ?? null,
+      pdfAsset: pdfAsset ?? openNativePdf?.pdfAsset ?? null,
+      pdfPage: openNativePdf?.currentPage ?? node?.sourceAnchor?.pdfPage ?? null,
       autoRequestOnOpen,
       onMutated: () => void this.refreshAllViews(),
     });

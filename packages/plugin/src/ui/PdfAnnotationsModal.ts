@@ -1,6 +1,7 @@
 import { Dialog, showMessage } from 'siyuan';
 import type { NativePdfAnnotation } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
+import { captureAndUploadPdfPageForAi } from '../native-pdf-helper.js';
 import { openAiExplanationModal, openQuickSelectionToCardDialog } from './AiExplanationModal.js';
 import { escapeHtml } from './render-helpers.js';
 
@@ -88,9 +89,10 @@ export function openPdfAnnotationsModal(options: {
               </div>
               <div style="display:flex;gap:5px;flex-wrap:wrap;">
                 <button class="mf-btn mf-btn--sm" data-pa-jump="${idx}" type="button">↗ 跳回原页</button>
-                <button class="mf-btn mf-btn--sm" data-pa-extract="${idx}" type="button">${a.imported ? '再次摘录' : '✂ 存为渐进摘录'}</button>
-                <button class="mf-btn mf-btn--primary mf-btn--sm" data-pa-card="${idx}" type="button">⚡ 转成闪卡</button>
+                <button class="mf-btn mf-btn--sm" data-pa-extract="${idx}" type="button">${a.imported ? '再次摘录' : '✂ 摘录'}</button>
+                <button class="mf-btn mf-btn--sm" data-pa-card="${idx}" type="button">⚡ 手动制卡</button>
                 <button class="mf-btn mf-btn--sm" data-pa-ai="${idx}" type="button">🤖 AI 精讲</button>
+                <button class="mf-btn mf-btn--primary mf-btn--sm" data-pa-ai-cards="${idx}" title="把此标注截图+整页发给 AI，讲透并由 AI 直接总结成原子闪卡" type="button">🪄 AI 总结成卡</button>
               </div>
             </div>
             <div style="font-size:13.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word;">${escapeHtml(displayText)}</div>
@@ -143,18 +145,57 @@ export function openPdfAnnotationsModal(options: {
       });
     });
 
-    listEl.querySelectorAll<HTMLButtonElement>('[data-pa-ai]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const a = items[Number(btn.dataset.paAi)];
-        if (!a) return;
+    const triggerAiForAnnotation = async (
+      btn: HTMLButtonElement,
+      a: NativePdfAnnotation,
+      summarizeCards: boolean,
+    ) => {
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '截图中…';
+      try {
+        const cap = await captureAndUploadPdfPageForAi(options.repo, {
+          pdfAsset: a.pdfAsset,
+          pageNumber: a.page,
+          pdfRect: a.isRect ? a.rect ?? null : null,
+        });
+        const cardClause = summarizeCards
+          ? '，**并且直接针对我的这个困惑/难点调用 propose_draft_cards 总结提炼 2~4 张高质量原子闪卡（问答卡 / {{c1::...}} 挖空卡 / 公式挖空卡）送到我的 MemoFlow 草稿箱**'
+          : '';
+        const focusQ = a.content
+          ? `请重点详细讲解我在《${title}》PDF 第 ${a.page} 页高亮标注的这段内容（已附整页高清图${cap.cropAsset ? '与标注区域特写' : ''}），用大白话+公式逐项拆解+具体例子帮我彻底搞懂并调用 publish_ai_explanation 写回思源${cardClause}：\n\n「${a.content}」`
+          : `请重点详细讲解我在《${title}》PDF 第 ${a.page} 页用矩形框标注出来的核心区域（第一张图是我的矩形框特写，第二张图是完整第 ${a.page} 页上下文），用大白话+公式逐项拆解+具体例子帮我彻底搞懂并调用 publish_ai_explanation 写回思源${cardClause}。`;
         openAiExplanationModal({
           repo: options.repo,
           sourceBlockId: options.sourceBlockId,
           pdfAsset: a.pdfAsset,
           pdfPage: a.page,
+          initialPageImageAsset: cap.fullPageAsset,
+          extraImageAssets: cap.cropAsset ? [cap.cropAsset] : [],
+          initialSelectedText: a.content || cap.pageText || `PDF 第 ${a.page} 页矩形框选标注`,
+          initialQuestion: focusQ,
           autoRequestOnOpen: true,
           onMutated: options.onMutated,
         });
+      } catch (err) {
+        showMessage(`捕获标注页面失败：${err instanceof Error ? err.message : String(err)}`, 4000, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    };
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-pa-ai]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const a = items[Number(btn.dataset.paAi)];
+        if (a) void triggerAiForAnnotation(btn, a, false);
+      });
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-pa-ai-cards]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const a = items[Number(btn.dataset.paAiCards)];
+        if (a) void triggerAiForAnnotation(btn, a, true);
       });
     });
   };

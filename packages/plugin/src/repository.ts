@@ -1875,15 +1875,30 @@ export class MemoFlowRepository {
     return anchor;
   }
 
+  public findNodeByPdfAsset(pdfAssetPath: string): IrNodeRecord | null {
+    const clean = pdfAssetPath.replace(/^\/+/, '');
+    if (!clean) return null;
+    for (const n of Object.values(this.state.nodes)) {
+      const a = n.sourceAnchor?.pdfAsset?.replace(/^\/+/, '');
+      if (a && a === clean && n.lifecycle === 'active') return n;
+    }
+    for (const n of Object.values(this.state.nodes)) {
+      const a = n.sourceAnchor?.pdfAsset?.replace(/^\/+/, '');
+      if (a && a === clean) return n;
+    }
+    return null;
+  }
+
   /**
    * Captures the ENTIRE current page (full SiYuan doc Markdown + optional rendered PDF page PNG
-   * + embedded images) into active-anchor.json so Antigravity can produce a maximally detailed
-   * structured explanation and publish it back via `publish_ai_explanation`.
+   * + optional cropped annotation PNG + embedded images) into active-anchor.json so Antigravity
+   * can produce a maximally detailed structured explanation and publish it back via `publish_ai_explanation`.
    */
   public async requestPageDeepExplanation(
     blockId: string,
     options: {
       pageImageAsset?: string | null;
+      extraImageAssets?: string[];
       pdfAsset?: string | null;
       pdfPage?: number | null;
       selectedText?: string;
@@ -1893,9 +1908,14 @@ export class MemoFlowRepository {
     nowMs = Date.now(),
   ): Promise<ReadingAnchorPayload> {
     await this.load();
-    const blk = await this.api.getBlockById(blockId);
+    const blk = await this.api.getBlockById(blockId).catch(() => null);
     const node = this.state.nodes[blockId];
-    const live = await this.getLiveBlockContent(blockId);
+    const live = await this.getLiveBlockContent(blockId).catch(() => ({
+      markdown: '',
+      images: [] as string[],
+      pdfAsset: null as string | null,
+      hpath: blockId,
+    }));
 
     const rootDocId = blk?.root_id ?? node?.rootDocId ?? blockId;
     const notebookId = blk?.box ?? node?.notebookId ?? '';
@@ -1909,6 +1929,7 @@ export class MemoFlowRepository {
     const mergedImages = [
       ...new Set(
         [
+          ...(options.extraImageAssets ?? []),
           ...(options.pageImageAsset ? [options.pageImageAsset] : []),
           ...live.images,
         ].filter(Boolean),
