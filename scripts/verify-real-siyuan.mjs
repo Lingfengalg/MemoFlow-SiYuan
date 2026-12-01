@@ -603,7 +603,26 @@ try {
   const purgedOrphans = await repo.cleanupOrphanNodes();
   assert.ok(purgedOrphans.includes(orphanDocId), 'cleanupOrphanNodes must purge deleted SiYuan doc');
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.6.1 DELETE/ORPHAN/PDF-JBIG2) PASSED!', {
+  // 12. v0.7.0 Skip-and-Pull-Next, Pull-Upcoming & Today Unlimited Study Bonus verification:
+  const skipTargetId = imported.createdSectionDocIds[0];
+  const futureItemId = imported.createdSectionDocIds[2];
+  // Ensure futureItemId is genuinely scheduled in the future
+  repo.state.nodes[futureItemId].dueAt = Date.now() + 5 * 86_400_000;
+  repo.state.nodes[futureItemId].postponeUntil = null;
+  await repo.saveState();
+
+  const skipRes = await repo.skipNodeAndPullNext(skipTargetId);
+  assert.ok(skipRes.pulledNode, 'skipNodeAndPullNext must pull an upcoming item forward to fill slot');
+  assert.ok((repo.state.nodes[skipTargetId].postponeUntil ?? 0) > Date.now(), 'Skipped item must be deferred');
+  assert.ok((repo.state.nodes[skipRes.pulledNode.blockId].dueAt ?? Infinity) <= Date.now() + 1000, 'Pulled item must become due today');
+
+  const pulledMore = await repo.pullUpcomingToToday(2);
+  assert.ok(pulledMore.length >= 1, 'pullUpcomingToToday must pull future chapters forward on demand');
+  const unlim = await repo.addTodayExtraStudyBudget({ unlimited: true });
+  assert.equal(unlim.unlimited, true);
+  assert.equal(repo.getEffectiveRulesForToday().dailyReadingBudget, 9999);
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.7.0 NATIVE-READ/SKIP/PULL-MORE/UNLIMITED) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,

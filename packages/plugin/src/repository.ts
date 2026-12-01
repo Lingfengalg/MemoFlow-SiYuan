@@ -92,6 +92,13 @@ export interface PersistedMemoFlowState {
   reviewLogs: ReviewLogEntry[];
   /** Cards rated Again recently for SuperMemo-style Final Drill */
   sessionFailedBlockIds: string[];
+  /** Optional same-day temporary extra budget / unlimited study override (auto-resets next study day) */
+  todayExtraStudy?: {
+    studyDayKey: string;
+    extraReading: number;
+    extraFsrs: number;
+    unlimited: boolean;
+  } | null;
   lastPostponeUndo: {
     appliedAt: number;
     changes: Array<{ blockId: string; previousPostponeUntil: number | null }>;
@@ -114,6 +121,7 @@ export function createEmptyState(): PersistedMemoFlowState {
     activityEvents: [],
     reviewLogs: [],
     sessionFailedBlockIds: [],
+    todayExtraStudy: null,
     lastPostponeUndo: null,
   };
 }
@@ -175,6 +183,7 @@ export class MemoFlowRepository {
           activityEvents: Array.isArray(parsed.activityEvents) ? parsed.activityEvents : [],
           reviewLogs: Array.isArray(parsed.reviewLogs) ? parsed.reviewLogs : [],
           sessionFailedBlockIds: Array.isArray(parsed.sessionFailedBlockIds) ? parsed.sessionFailedBlockIds : [],
+          todayExtraStudy: parsed.todayExtraStudy ?? null,
           lastPostponeUndo: parsed.lastPostponeUndo ?? null,
         };
       } catch {
@@ -553,7 +562,6 @@ export class MemoFlowRepository {
     const node = this.state.nodes[blockId];
     if (!node) throw new Error(`节点 ${blockId} 不存在`);
     const snoozed = scheduleReadingSnooze(delayDays, nowMs);
-    // For FSRS cards only mutate postponeUntil so underlying memory dueAt stays authentic
     if (node.kind === 'topic' || node.kind === 'excerpt') {
       node.dueAt = snoozed.dueAt;
       node.postponeUntil = snoozed.postponeUntil;
@@ -562,6 +570,185 @@ export class MemoFlowRepository {
     }
     await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
     return node;
+  }
+
+  /**
+   * Skips a node for today (+1 day without mutating FSRS base dueAt or incrementing reps)
+   * AND automatically pulls the earliest upcoming/deferred item forward to today to fill its slot!
+   */
+  public async skipNodeAndPullNext(
+    blockId: string,
+    options: { diveId?: string | null; examGoalId?: string | null; delayDays?: number; nowMs?: number } = {},
+  ): Promise<{ skippedTitle: string; pulledNode: IrNodeRecord | null }> {
+    await this.load();
+    const nowMs = options.nowMs ?? Date.now();
+    const node = this.state.nodes[blockId];
+    if (!node) throw new Error(`节点 ${blockId} 不存在`);
+
+    const delayDays = Math.max(1, Math.min(14, options.delayDays ?? 1));
+    const snoozed = scheduleReadingSnooze(delayDays, nowMs);
+    const undoRecords: Array<{ blockId: string; previousPostponeUntil: number | null }> = [
+      { blockId: node.blockId, previousPostponeUntil: node.postponeUntil },
+    ];
+    node.postponeUntil = snoozed.postponeUntil;
+
+    // Find the earliest upcoming/postponed active item (preferring same stream & current scope) and pull it forward!
+    const inactiveSet = new Set(this.state.inactiveRootIds);
+    const allNodes = Object.values(this.state.nodes);
+    const allDives = Object.values(this.state.dives);
+    let scopeSet: Set<string> | null = null;
+    if (options.examGoalId && this.state.examGoals[options.examGoalId]) {
+      scopeSet = new Set(resolveExamGoalNodes(this.state.examGoals[options.examGoalId]!, allNodes, allDives).map((n) => n.blockId));
+    } else if (options.diveId && this.state.dives[options.diveId]) {
+      scopeSet = new Set(this.state.dives[options.diveId]!.sourceIds);
+    }
+
+    const matchesScope = (n: IrNodeRecord) =>
+      !scopeSet ||
+      scopeSet.has(n.blockId) ||
+      scopeSet.has(n.rootDocId) ||
+      scopeSet.has(n.notebookId) ||
+      n.pathNodeIds.some((id) => scopeSet!.has(id));
+
+    const wantReading = node.kind === 'topic' || node.kind === 'excerpt';
+    const upcomingCandidates = allNodes
+      .filter((n) => {
+        if (n.blockId === blockId || n.lifecycle !== 'active') return false;
+        if (n.pathNodeIds.some((id) => inactiveSet.has(id))) return false;
+        if (!matchesScope(n)) return false;
+        const effDue =
+          n.dueAt === null ? null : n.postponeUntil === null ? n.dueAt : Math.max(n.dueAt, n.postponeUntil);
+        return effDue !== null && effDue > nowMs;
+      })
+      .sort((a, b) => {
+        const aSameStream = (a.kind === 'topic' || a.kind === 'excerpt') === wantReading ? 0 : 1;
+        const bSameStream = (b.kind === 'topic' || b.kind === 'excerpt') === wantReading ? 0 : 1;
+        if (aSameStream !== bSameStream) return aSameStream - bSameStream;
+        const aPostponed = a.postponeUntil && a.postponeUntil > nowMs ? 0 : 1;
+        const bPostponed = b.postponeUntil && b.postponeUntil > nowMs ? 0 : 1;
+        if (aPostponed !== bPostponed) return aPostponed - bPostponed;
+        const aEff = Math.max(a.dueAt ?? 0, a.postponeUntil ?? 0);
+        const bEff = Math.max(b.dueAt ?? 0, b.postponeUntil ?? 0);
+        return aEff - bEff || a.effectivePriority - b.effectivePriority;
+      });
+
+    const pulledNode = upcomingCandidates[0] ?? null;
+    if (pulledNode) {
+      undoRecords.push({ blockId: pulledNode.blockId, previousPostponeUntil: pulledNode.postponeUntil });
+      pulledNode.postponeUntil = null;
+      if (pulledNode.dueAt === null || pulledNode.dueAt > nowMs) {
+        pulledNode.dueAt = nowMs;
+      }
+      await this.syncBlockAttrs(pulledNode);
+    }
+
+    this.state.lastPostponeUndo = { appliedAt: nowMs, changes: undoRecords };
+    await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
+    return { skippedTitle: node.title, pulledNode };
+  }
+
+  /**
+   * Pulls the next N earliest upcoming/staggered/postponed items forward to TODAY
+   * and lifts today's daily budget accordingly so users can study more whenever they feel energized!
+   */
+  public async pullUpcomingToToday(
+    count: number,
+    options: { stream?: 'all' | 'reading' | 'fsrs'; diveId?: string | null; examGoalId?: string | null; nowMs?: number } = {},
+  ): Promise<IrNodeRecord[]> {
+    await this.load();
+    const nowMs = options.nowMs ?? Date.now();
+    const wantCount = Math.max(1, Math.min(50, Math.round(count)));
+    const inactiveSet = new Set(this.state.inactiveRootIds);
+    const allNodes = Object.values(this.state.nodes);
+    const allDives = Object.values(this.state.dives);
+
+    let scopeSet: Set<string> | null = null;
+    if (options.examGoalId && this.state.examGoals[options.examGoalId]) {
+      scopeSet = new Set(resolveExamGoalNodes(this.state.examGoals[options.examGoalId]!, allNodes, allDives).map((n) => n.blockId));
+    } else if (options.diveId && this.state.dives[options.diveId]) {
+      scopeSet = new Set(this.state.dives[options.diveId]!.sourceIds);
+    }
+    const matchesScope = (n: IrNodeRecord) =>
+      !scopeSet ||
+      scopeSet.has(n.blockId) ||
+      scopeSet.has(n.rootDocId) ||
+      scopeSet.has(n.notebookId) ||
+      n.pathNodeIds.some((id) => scopeSet!.has(id));
+
+    const upcoming = allNodes
+      .filter((n) => {
+        if (n.lifecycle !== 'active') return false;
+        if (n.pathNodeIds.some((id) => inactiveSet.has(id))) return false;
+        if (!matchesScope(n)) return false;
+        const isRead = n.kind === 'topic' || n.kind === 'excerpt';
+        if (options.stream === 'reading' && !isRead) return false;
+        if (options.stream === 'fsrs' && isRead) return false;
+        const effDue =
+          n.dueAt === null ? null : n.postponeUntil === null ? n.dueAt : Math.max(n.dueAt, n.postponeUntil);
+        return effDue !== null && effDue > nowMs;
+      })
+      .sort((a, b) => {
+        const aEff = Math.max(a.dueAt ?? 0, a.postponeUntil ?? 0);
+        const bEff = Math.max(b.dueAt ?? 0, b.postponeUntil ?? 0);
+        return aEff - bEff || a.effectivePriority - b.effectivePriority;
+      });
+
+    const chosen = upcoming.slice(0, wantCount);
+    let readAdded = 0;
+    let fsrsAdded = 0;
+    for (const n of chosen) {
+      n.postponeUntil = null;
+      n.dueAt = nowMs;
+      if (n.kind === 'topic' || n.kind === 'excerpt') readAdded += 1;
+      else fsrsAdded += 1;
+      await this.syncBlockAttrs(n);
+    }
+
+    if (readAdded > 0 || fsrsAdded > 0) {
+      await this.addTodayExtraStudyBudget({ extraReading: readAdded, extraFsrs: fsrsAdded, nowMs });
+    }
+    await this.saveState();
+    return chosen;
+  }
+
+  /**
+   * Lifts today's daily study budget on demand (e.g. "+5 readings", "+20 cards", or "Unlimited today")
+   * without mutating permanent daily budget defaults; resets automatically next 04:00 study day.
+   */
+  public async addTodayExtraStudyBudget(options: {
+    extraReading?: number;
+    extraFsrs?: number;
+    unlimited?: boolean;
+    nowMs?: number;
+  }): Promise<{ studyDayKey: string; extraReading: number; extraFsrs: number; unlimited: boolean }> {
+    await this.load();
+    const nowMs = options.nowMs ?? Date.now();
+    const todayKey = computeStudyDayKey(nowMs, this.state.rules.studyTz, this.state.rules.cutoffHour);
+    const cur =
+      this.state.todayExtraStudy && this.state.todayExtraStudy.studyDayKey === todayKey
+        ? this.state.todayExtraStudy
+        : { studyDayKey: todayKey, extraReading: 0, extraFsrs: 0, unlimited: false };
+
+    cur.extraReading += Math.max(0, Math.round(options.extraReading ?? 0));
+    cur.extraFsrs += Math.max(0, Math.round(options.extraFsrs ?? 0));
+    if (options.unlimited !== undefined) cur.unlimited = options.unlimited;
+    this.state.todayExtraStudy = cur;
+    await this.saveState();
+    return cur;
+  }
+
+  public getEffectiveRulesForToday(nowMs = Date.now()): UnifiedFlowRules {
+    const todayKey = computeStudyDayKey(nowMs, this.state.rules.studyTz, this.state.rules.cutoffHour);
+    const bonus =
+      this.state.todayExtraStudy && this.state.todayExtraStudy.studyDayKey === todayKey
+        ? this.state.todayExtraStudy
+        : null;
+    if (!bonus) return this.state.rules;
+    return {
+      ...this.state.rules,
+      dailyReadingBudget: bonus.unlimited ? 9999 : this.state.rules.dailyReadingBudget + bonus.extraReading,
+      dailyFsrsBudget: bonus.unlimited ? 9999 : this.state.rules.dailyFsrsBudget + bonus.extraFsrs,
+    };
   }
 
   public async rescheduleNodeToDate(blockId: string, targetDueAt: number): Promise<IrNodeRecord> {
@@ -1774,11 +1961,12 @@ export class MemoFlowRepository {
       scopeIds = new Set(this.state.dives[options.diveId]!.sourceIds);
     }
 
+    const effectiveRules = this.getEffectiveRulesForToday(nowMs);
     const composed = composeUnifiedFlowQueue({
       nodes: allNodes,
       nowMs,
       mode: options.mode ?? 'recommended',
-      rules: this.state.rules,
+      rules: effectiveRules,
       processedReadingToday,
       processedFsrsToday,
       diveSourceIds: scopeIds,

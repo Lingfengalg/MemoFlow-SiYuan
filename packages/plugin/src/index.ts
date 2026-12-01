@@ -6,7 +6,14 @@ import {
   openTab,
   Plugin,
   showMessage,
+  type IProtyle,
 } from 'siyuan';
+import {
+  formatIntervalShort,
+  PUSH_QUEUE_PRIORITIES,
+  scheduleReadingAdvance,
+  type PushQueuePriority,
+} from '@memoflow-siyuan/core';
 import 'katex/dist/katex.min.css';
 import './ui/styles.css';
 import { SiYuanKernelClient } from './siyuan-api.js';
@@ -14,9 +21,12 @@ import { MemoFlowRepository } from './repository.js';
 import { FlowWorkspaceController } from './ui/FlowWorkspace.js';
 import { DockPanelController } from './ui/DockPanel.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ui/ClozeModal.js';
+import { openDeleteNodesDialog } from './ui/DeleteConfirmModal.js';
 import { openExternalImportModal } from './ui/ExternalImportModal.js';
 import { openPdfAutoImportModal } from './ui/PdfAutoImportModal.js';
+import { openQuickCardReviewDialog } from './ui/QuickCardReviewModal.js';
 import { openSplitMarkdownModal } from './ui/SplitMarkdownModal.js';
+import { escapeHtml, splitDisplayTitle } from './ui/render-helpers.js';
 
 const FLOW_TAB_TYPE = 'memoflow_flow_tab';
 const DOCK_TYPE = 'memoflow_dock';
@@ -45,8 +55,15 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     }, delay);
   };
 
-  private onProtyleActivity = () => {
+  private onProtyleActivity = (e?: CustomEvent) => {
     this.scheduleAutoTrack();
+    const protyle = (e?.detail as { protyle?: IProtyle } | undefined)?.protyle;
+    if (protyle) {
+      this.mountNativeReadingBarForProtyle(protyle);
+    } else {
+      this.syncActiveNativeReadingBar();
+    }
+    void this.dockController?.render();
   };
 
   private onDocumentPointerOrKey = (e: Event) => {
@@ -170,6 +187,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
         const ctrl = new FlowWorkspaceController(custom.element as HTMLElement, this.repo, {
           app: this.app,
           onOpenBlock: (id) => this.openBlockInSiYuan(id),
+          onOpenPdf: (path, page) => this.openPdfInSiYuan(path, page),
           onStateChanged: () => void this.refreshAllViews(),
         });
         this.flowControllers.add(ctrl);
@@ -194,6 +212,24 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       data: {},
       init: (dock) => {
         this.dockController = new DockPanelController(dock.element as HTMLElement, this.repo, {
+          getActiveDocId: () => this.getActiveRootDocId(),
+          onOpenBlockInSiYuan: (id) => this.openBlockInSiYuan(id),
+          onOpenPdfInSiYuan: (path, page) => this.openPdfInSiYuan(path, page),
+          onOpenNextNatively: (excludeId) => this.openNextQueueItemNatively(excludeId),
+          onEnrollActiveDoc: () => this.handleEnrollActiveDoc(),
+          onSplitActiveDoc: () => {
+            const rootId = this.getActiveRootDocId();
+            if (!rootId) {
+              showMessage('请先在思源打开一篇文档', 3000, 'error');
+              return;
+            }
+            void openSplitMarkdownModal({
+              repo: this.repo,
+              sourceBlockId: rootId,
+              onSplitDone: () => void this.refreshAllViews(),
+            });
+          },
+          onExtractSelection: () => this.handleExtractActiveSelection(),
           onOpenFlow: (opts) => this.openFlowWorkspace(opts),
           onOpenPdfAutoImport: () => this.openPdfAutoImport(),
           onOpenExternalImport: () =>
@@ -205,6 +241,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
               },
             }),
           onCaptureCurrentBlock: () => this.handleCaptureActiveBlock(),
+          onStateChanged: () => void this.refreshAllViews(),
         });
         void this.dockController.render();
       },
@@ -261,6 +298,16 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       hotkey: '⌥⇧P',
       callback: () => this.openPdfAutoImport(),
     });
+    this.addCommand({
+      langKey: 'nativeAdvanceNext',
+      hotkey: '⌥⇧N',
+      callback: () => void this.handleNativeAdvanceActiveDoc(),
+    });
+    this.addCommand({
+      langKey: 'nativeSkipNext',
+      hotkey: '⌥⇧K',
+      callback: () => void this.handleNativeSkipActiveDoc(),
+    });
 
     // 6. Native SiYuan block menu, document title menu & zero-click Auto-Track listeners
     this.eventBus.on('click-blockicon', this.onBlockIconClick);
@@ -287,6 +334,193 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     this.dockController?.destroy();
     for (const c of this.flowControllers) c.destroy();
     this.flowControllers.clear();
+    document.querySelectorAll('[data-mf-native-bar="1"]').forEach((el) => el.remove());
+  }
+
+  private getActiveRootDocId(): string | null {
+    const editor = getActiveEditor(false);
+    return editor?.protyle?.block?.rootID || editor?.protyle?.block?.id || null;
+  }
+
+  private openPdfInSiYuan(pdfAssetPath: string, page = 1): void {
+    const cleanPath = pdfAssetPath.replace(/^\/+/, '');
+    if (this.isMobile) {
+      window.open(`/${cleanPath}#page=${page}`, '_blank');
+      return;
+    }
+    openTab({
+      app: this.app,
+      pdf: { path: cleanPath, page: Math.max(1, page) },
+      position: 'right',
+    });
+  }
+
+  private openNextQueueItemNatively(excludeBlockId?: string): void {
+    const flow = this.repo.getUnifiedFlow({ mode: 'recommended' });
+    const next = flow.queue.find((q) => q.blockId !== excludeBlockId) ?? flow.queue[0];
+    if (!next) {
+      showMessage('今日队列已全部完成！可在右侧 Dock 点「⏩ 提前多读 +3」或「🔥 今日不限量」继续畅读。');
+      return;
+    }
+    if (next.stream === 'reading') {
+      this.openBlockInSiYuan(next.blockId);
+    } else {
+      openQuickCardReviewDialog({
+        repo: this.repo,
+        node: next.node,
+        onOpenBlockInSiYuan: (id) => this.openBlockInSiYuan(id),
+        onRatedAndContinue: () => this.openNextQueueItemNatively(next.blockId),
+        onMutated: () => void this.refreshAllViews(),
+      });
+    }
+  }
+
+  private async handleEnrollActiveDoc(): Promise<void> {
+    const rootId = this.getActiveRootDocId();
+    if (!rootId) {
+      showMessage('请先在思源打开一篇文档', 3000, 'error');
+      return;
+    }
+    await this.handleEnrollBlock(rootId);
+  }
+
+  private async handleNativeAdvanceActiveDoc(): Promise<void> {
+    const rootId = this.getActiveRootDocId();
+    const node = rootId ? this.repo.state.nodes[rootId] : null;
+    if (!node || node.lifecycle !== 'active') {
+      showMessage('当前思源文档不在活跃渐进队列中', 2500);
+      return;
+    }
+    const updated = await this.repo.advanceReading(node.blockId);
+    showMessage(`已推进阅读，下次 ${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后重逢`);
+    await this.refreshAllViews();
+    this.openNextQueueItemNatively(node.blockId);
+  }
+
+  private async handleNativeSkipActiveDoc(): Promise<void> {
+    const rootId = this.getActiveRootDocId();
+    const node = rootId ? this.repo.state.nodes[rootId] : null;
+    if (!node || node.lifecycle !== 'active') {
+      showMessage('当前思源文档不在活跃渐进队列中', 2500);
+      return;
+    }
+    const res = await this.repo.skipNodeAndPullNext(node.blockId);
+    showMessage(
+      res.pulledNode
+        ? `已跳过今天，提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
+        : '已跳过今天（+1 天）',
+    );
+    await this.refreshAllViews();
+    if (res.pulledNode && (res.pulledNode.kind === 'topic' || res.pulledNode.kind === 'excerpt')) {
+      this.openBlockInSiYuan(res.pulledNode.blockId);
+    } else {
+      this.openNextQueueItemNatively(node.blockId);
+    }
+  }
+
+  private syncActiveNativeReadingBar(): void {
+    const editor = getActiveEditor(false);
+    if (editor?.protyle) {
+      this.mountNativeReadingBarForProtyle(editor.protyle);
+    }
+  }
+
+  /**
+   * Injects a sleek 1-line incremental reading bar inside SiYuan's own native Protyle editor
+   * ONLY for enrolled MemoFlow documents, letting users read 100% natively in SiYuan without opening any plugin tab!
+   */
+  private mountNativeReadingBarForProtyle(protyle: IProtyle): void {
+    const hostEl = protyle?.element;
+    if (!hostEl) return;
+    // Never inject inside MemoFlow's own embedded Protyle preview
+    if (hostEl.closest('.mf-protyle-embed')) return;
+
+    const existing = hostEl.querySelector('[data-mf-native-bar="1"]');
+    const rootId = protyle.block?.rootID;
+    const node = rootId ? this.repo.state.nodes[rootId] : null;
+
+    if (!node || node.lifecycle !== 'active') {
+      existing?.remove();
+      return;
+    }
+
+    const bar = (existing as HTMLDivElement | null) ?? document.createElement('div');
+    bar.dataset.mfNativeBar = '1';
+    bar.className = 'mf-native-bar';
+    const isRead = node.kind === 'topic' || node.kind === 'excerpt';
+    const nextAdv = isRead ? scheduleReadingAdvance(node, Date.now(), this.repo.state.rules) : null;
+    const pdfAsset = node.sourceAnchor?.pdfAsset ?? null;
+
+    bar.innerHTML = `
+      <span class="mf-badge" style="font-size:11px;">MemoFlow 渐进阅读</span>
+      <select class="mf-select mf-nb-prio" style="padding:1px 5px;font-size:11px;" title="修改优先级">
+        ${PUSH_QUEUE_PRIORITIES.map((p) => `<option value="${p}" ${node.effectivePriority === p ? 'selected' : ''}>P${p}</option>`).join('')}
+      </select>
+      ${
+        isRead && nextAdv
+          ? `<button class="mf-btn mf-btn--primary mf-nb-adv" style="padding:2px 9px;font-size:11px;" type="button">✅ 推进并跳下一篇 (${formatIntervalShort(nextAdv.intervalMs)})</button>`
+          : ''
+      }
+      <button class="mf-btn mf-nb-skip" style="padding:2px 8px;font-size:11px;" title="跳过今天，把后续顺延往前补位" type="button">⏭ 跳过补位</button>
+      ${pdfAsset ? `<button class="mf-btn mf-nb-pdf" style="padding:2px 8px;font-size:11px;" type="button">📄 思源原生开 PDF</button>` : ''}
+      <button class="mf-btn mf-nb-extract" style="padding:2px 8px;font-size:11px;" type="button">✂ 摘录选区</button>
+      <button class="mf-btn mf-nb-dismiss" style="padding:2px 8px;font-size:11px;" type="button">✔ 消化</button>
+      <button class="mf-btn mf-btn--danger mf-nb-del" style="padding:2px 8px;font-size:11px;" type="button">🗑 删除</button>
+    `;
+
+    if (!existing) {
+      const breadcrumb = hostEl.querySelector('.protyle-breadcrumb');
+      if (breadcrumb && breadcrumb.parentElement) {
+        breadcrumb.insertAdjacentElement('afterend', bar);
+      } else {
+        hostEl.prepend(bar);
+      }
+    }
+
+    (bar.querySelector('.mf-nb-prio') as HTMLSelectElement).addEventListener('change', async (e) => {
+      const p = Number((e.target as HTMLSelectElement).value) as PushQueuePriority;
+      await this.repo.setNodePriority(node.blockId, p);
+      showMessage(`已设为 P${p}`);
+      await this.refreshAllViews();
+    });
+    bar.querySelector('.mf-nb-adv')?.addEventListener('click', async () => {
+      const updated = await this.repo.advanceReading(node.blockId);
+      showMessage(`已推进！下次 ${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后重逢`);
+      await this.refreshAllViews();
+      this.openNextQueueItemNatively(node.blockId);
+    });
+    bar.querySelector('.mf-nb-skip')!.addEventListener('click', async () => {
+      const res = await this.repo.skipNodeAndPullNext(node.blockId);
+      showMessage(
+        res.pulledNode
+          ? `已跳过今天，提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
+          : '已跳过今天（+1 天）',
+      );
+      await this.refreshAllViews();
+      if (res.pulledNode && (res.pulledNode.kind === 'topic' || res.pulledNode.kind === 'excerpt')) {
+        this.openBlockInSiYuan(res.pulledNode.blockId);
+      } else {
+        this.openNextQueueItemNatively(node.blockId);
+      }
+    });
+    bar.querySelector('.mf-nb-pdf')?.addEventListener('click', () => {
+      if (pdfAsset) this.openPdfInSiYuan(pdfAsset, node.sourceAnchor?.pdfPage ?? 1);
+    });
+    bar.querySelector('.mf-nb-extract')!.addEventListener('click', () => void this.handleExtractActiveSelection());
+    bar.querySelector('.mf-nb-dismiss')!.addEventListener('click', async () => {
+      await this.repo.dismissNode(node.blockId);
+      showMessage('已标记消化退出队列');
+      await this.refreshAllViews();
+      this.openNextQueueItemNatively(node.blockId);
+    });
+    bar.querySelector('.mf-nb-del')!.addEventListener('click', () => {
+      openDeleteNodesDialog({
+        repo: this.repo,
+        blockIds: [node.blockId],
+        label: splitDisplayTitle(node.title).primary,
+        onDeleted: () => void this.refreshAllViews(),
+      });
+    });
   }
 
   private async runBackgroundSweep(notify: boolean): Promise<void> {
@@ -330,6 +564,10 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
         onOpenBlock: (id) => {
           dialog.destroy();
           this.openBlockInSiYuan(id);
+        },
+        onOpenPdf: (path, page) => {
+          dialog.destroy();
+          this.openPdfInSiYuan(path, page);
         },
         onStateChanged: () => void this.refreshAllViews(),
       });
@@ -440,6 +678,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
   }
 
   private async refreshAllViews(): Promise<void> {
+    this.syncActiveNativeReadingBar();
     await this.dockController?.render();
     for (const c of this.flowControllers) {
       await c.render();

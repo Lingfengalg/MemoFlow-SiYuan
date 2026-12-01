@@ -12,6 +12,8 @@ export function openKeyboardHelpModal(): void {
           <div class="mf-kb-row"><kbd>Space</kbd><span>闪卡翻面显示答案</span></div>
           <div class="mf-kb-row"><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>4</kbd><span>FSRS 评分：重来 / 困难 / 良好 / 简单</span></div>
           <div class="mf-kb-row"><kbd>Ctrl+Enter</kbd><span>推进当前渐进阅读并排程下次</span></div>
+          <div class="mf-kb-row"><kbd>Alt+K</kbd><span>跳过今天，自动把后续顺延项往前补位 (Skip)</span></div>
+          <div class="mf-kb-row"><kbd>Alt+Shift+N / K</kbd><span>在思源原生编辑器中直接推进 / 跳过并跳下一篇</span></div>
           <div class="mf-kb-row"><kbd>Alt+X</kbd><span>原地摘录当前选中文本 (Extract)</span></div>
           <div class="mf-kb-row"><kbd>Alt+Z</kbd><span>原地生成文本挖空卡 (Cloze)</span></div>
           <div class="mf-kb-row"><kbd>Alt+Q</kbd><span>打开公式局部挖空编辑器</span></div>

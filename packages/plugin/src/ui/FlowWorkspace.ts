@@ -16,7 +16,7 @@ import {
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ClozeModal.js';
-import { openDeleteNodesDialog } from './DeleteConfirmModal.js';
+import { openDeleteDiveDialog, openDeleteNodesDialog } from './DeleteConfirmModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
 import { renderExamGoalPanel } from './ExamGoalPanel.js';
 import { openExternalImportModal } from './ExternalImportModal.js';
@@ -41,6 +41,7 @@ import {
 export interface FlowWorkspaceCallbacks {
   app?: App;
   onOpenBlock: (blockId: string) => void;
+  onOpenPdf?: (pdfAssetPath: string, page?: number) => void;
   onStateChanged: () => void;
 }
 
@@ -214,6 +215,11 @@ export class FlowWorkspaceController {
           this.openQuickPriorityDialog(head.node);
           return;
         }
+        if (k === 'k') {
+          e.preventDefault();
+          void this.handleSkipNode(head.blockId);
+          return;
+        }
         if (head.stream === 'reading') {
           if (k === 'x') {
             e.preventDefault();
@@ -296,6 +302,22 @@ export class FlowWorkspaceController {
     this.revealed = false;
     if (this.selectedBlockId === blockId) this.selectedBlockId = null;
     showMessage(`已推进阅读，下次重逢：${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后`);
+    this.callbacks.onStateChanged();
+    await this.render();
+  }
+
+  private async handleSkipNode(blockId: string): Promise<void> {
+    const res = await this.repo.skipNodeAndPullNext(blockId, {
+      diveId: this.activeDiveId,
+      examGoalId: this.activeExamGoalId,
+    });
+    this.revealed = false;
+    this.selectedBlockId = res.pulledNode ? res.pulledNode.blockId : null;
+    showMessage(
+      res.pulledNode
+        ? `已跳过今天，并提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
+        : '已跳过今天（+1 天，可撤销）',
+    );
     this.callbacks.onStateChanged();
     await this.render();
   }
@@ -625,10 +647,35 @@ export class FlowWorkspaceController {
         <button class="mf-rail-tab ${this.queueFilter === 'leech' ? 'is-active' : ''}" data-qfilter="leech" type="button">顽固 (${leechCount})</button>
       </div>
       <div class="mf-queue-rail-list" id="mf-rail-list"></div>
+      <div class="mf-queue-rail-foot">
+        <button id="mf-rail-pull3" class="mf-btn" style="flex:1;justify-content:center;padding:4px 6px;font-size:11px;" title="想多读点儿？提前拉取后续 3 项到今天" type="button">⏩ 提前多读 +3</button>
+        <button id="mf-rail-unlim" class="mf-btn ${this.repo.state.todayExtraStudy?.unlimited ? 'mf-btn--primary' : ''}" style="padding:4px 7px;font-size:11px;" title="打破每日数量限制，今天不限量畅学" type="button">🔥 不限量</button>
+      </div>
     `;
     rail.querySelector('#mf-rail-all')!.addEventListener('click', () => {
       this.view = 'queue';
       void this.render();
+    });
+    rail.querySelector('#mf-rail-pull3')!.addEventListener('click', async () => {
+      const pulled = await this.repo.pullUpcomingToToday(3, {
+        diveId: this.activeDiveId,
+        examGoalId: this.activeExamGoalId,
+      });
+      if (pulled.length === 0) {
+        showMessage('后续排程暂无更多可提前拉取的项目');
+        return;
+      }
+      this.selectedBlockId = pulled[0]!.blockId;
+      showMessage(`已提前拉取 ${pulled.length} 项到今日队列！`);
+      this.callbacks.onStateChanged();
+      await this.render();
+    });
+    rail.querySelector('#mf-rail-unlim')!.addEventListener('click', async () => {
+      const next = !this.repo.state.todayExtraStudy?.unlimited;
+      await this.repo.addTodayExtraStudyBudget({ unlimited: next });
+      showMessage(next ? '已开启「今日不限量畅学」（明天自动恢复）' : '已恢复今日日常预算');
+      this.callbacks.onStateChanged();
+      await this.render();
     });
     (rail.querySelector('#mf-rail-time-cap') as HTMLSelectElement).addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value;
@@ -730,16 +777,22 @@ export class FlowWorkspaceController {
       (this.selectedBlockId ? activeQueue.find((q) => q.blockId === this.selectedBlockId) : null) ??
       activeQueue[0];
     if (!head) {
+      const overview = this.repo.getScheduleOverview({ mode: this.mode, diveId: this.activeDiveId });
       container.innerHTML = `
-        <div style="text-align:center;padding:48px 16px;">
-          <h2 class="mf-card-title">当前队列已清空</h2>
+        <div style="text-align:center;padding:44px 16px;">
+          <h2 class="mf-card-title">今日计划已全部清空</h2>
           <p style="color:var(--b3-theme-on-surface);margin-bottom:16px;">
             ${
               flow.waitingShortTermCount > 0 && flow.nextShortTermDueAt
                 ? `还有 ${flow.waitingShortTermCount} 张短期学习卡将在 ${formatIntervalShort(flow.nextShortTermDueAt - Date.now())} 后到期。`
-                : '在任意思源文档/段落右键或点击面包屑「加入渐进阅读」，即可开始 Foliole 式渐进学习流。'
+                : `后续已排程还有 <strong>${overview.upcoming.length}</strong> 项；今天精力充沛想多读点儿，随时可打破限制提前拉取！`
             }
           </p>
+          <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+            <button id="mf-empty-pull3" class="mf-btn mf-btn--primary" type="button">⏩ 提前多读后续 +3 项</button>
+            <button id="mf-empty-pull10" class="mf-btn" type="button">⏩ 提前多读 +10 项</button>
+            <button id="mf-empty-unlim" class="mf-btn" type="button">🔥 开启今日不限量畅学</button>
+          </div>
           <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
             <span class="mf-badge mf-tabular">阅读待推进 ${flow.stats.readingDue}</span>
             <span class="mf-badge mf-tabular">闪卡待复习 ${flow.stats.fsrsDue}</span>
@@ -747,6 +800,26 @@ export class FlowWorkspaceController {
           </div>
         </div>
       `;
+      container.querySelector('#mf-empty-pull3')!.addEventListener('click', async () => {
+        const pulled = await this.repo.pullUpcomingToToday(3, { diveId: this.activeDiveId, examGoalId: this.activeExamGoalId });
+        showMessage(pulled.length > 0 ? `已提前拉取 ${pulled.length} 项到今天！` : '后续暂无更多排程项');
+        if (pulled[0]) this.selectedBlockId = pulled[0].blockId;
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+      container.querySelector('#mf-empty-pull10')!.addEventListener('click', async () => {
+        const pulled = await this.repo.pullUpcomingToToday(10, { diveId: this.activeDiveId, examGoalId: this.activeExamGoalId });
+        showMessage(pulled.length > 0 ? `已提前拉取 ${pulled.length} 项到今天！` : '后续暂无更多排程项');
+        if (pulled[0]) this.selectedBlockId = pulled[0].blockId;
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+      container.querySelector('#mf-empty-unlim')!.addEventListener('click', async () => {
+        await this.repo.addTodayExtraStudyBudget({ unlimited: true });
+        showMessage('已开启「今日不限量畅学」');
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
       return;
     }
 
@@ -1000,6 +1073,7 @@ export class FlowWorkspaceController {
         <button class="mf-btn mf-btn--primary" id="mf-act-next" type="button">
           推进并排程下次 (${formatIntervalShort(nextPreview.intervalMs)} · ${nextPreview.growthFactor}x)
         </button>
+        <button class="mf-btn" id="mf-act-skip" title="今天跳过，自动把后续顺延/排程项往前补位 (Alt+K)" type="button">⏭ 跳过补位 (Alt+K)</button>
         <select class="mf-select" id="mf-act-snooze" title="快捷推迟 (SuperMemo Ctrl+J)">
           <option value="">快捷延迟…</option>
           <option value="1">延迟 +1天</option>
@@ -1013,7 +1087,8 @@ export class FlowWorkspaceController {
         <button class="mf-btn" id="mf-act-formula-cloze" type="button">公式挖空 (Alt+Q)</button>
         <button class="mf-btn" id="mf-act-image-cloze" type="button">图片遮挡</button>
         <button class="mf-btn" id="mf-act-ai" type="button">发给 AI 伴读</button>
-        <button class="mf-btn" id="mf-act-jump" type="button">打开原思源块</button>
+        <button class="mf-btn" id="mf-act-jump" type="button">在思源原生阅读</button>
+        ${live.pdfAsset && this.callbacks.onOpenPdf ? `<button class="mf-btn" id="mf-act-native-pdf" type="button">📄 思源原生开 PDF</button>` : ''}
         <button class="mf-btn" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>
         <button class="mf-btn" id="mf-act-sleep" type="button">休眠此文档分支</button>
         <button class="mf-btn mf-btn--danger" id="mf-act-delete" type="button">🗑 删除</button>
@@ -1026,6 +1101,10 @@ export class FlowWorkspaceController {
       };
 
       bar.querySelector('#mf-act-next')!.addEventListener('click', () => void this.handleAdvanceReading(node.blockId));
+      bar.querySelector('#mf-act-skip')!.addEventListener('click', () => void this.handleSkipNode(node.blockId));
+      bar.querySelector('#mf-act-native-pdf')?.addEventListener('click', () => {
+        if (live.pdfAsset) this.callbacks.onOpenPdf?.(live.pdfAsset, node.sourceAnchor?.pdfPage ?? 1);
+      });
 
       (bar.querySelector('#mf-act-snooze') as HTMLSelectElement).addEventListener('change', async (e) => {
         const val = Number((e.target as HTMLSelectElement).value);
@@ -1157,6 +1236,7 @@ export class FlowWorkspaceController {
         revealBar.className = 'mf-action-bar';
         revealBar.innerHTML = `
           <button class="mf-btn mf-btn--primary" id="mf-reveal-btn" type="button">显示答案 (Space)</button>
+          <button class="mf-btn" id="mf-card-skip" title="今天跳过，自动拉取后续补位 (Alt+K)" type="button">⏭ 跳过补位</button>
           <select class="mf-select" id="mf-card-snooze" title="快捷推迟 (SuperMemo Ctrl+J)">
             <option value="">快捷延迟…</option>
             <option value="1">延迟 +1天</option>
@@ -1172,6 +1252,7 @@ export class FlowWorkspaceController {
           this.revealed = true;
           void this.render();
         });
+        revealBar.querySelector('#mf-card-skip')!.addEventListener('click', () => void this.handleSkipNode(node.blockId));
         (revealBar.querySelector('#mf-card-snooze') as HTMLSelectElement).addEventListener('change', async (e) => {
           const days = Number((e.target as HTMLSelectElement).value);
           if (!days) return;
@@ -1343,10 +1424,17 @@ export class FlowWorkspaceController {
         this.view = 'flow';
         void this.render();
       });
-      item.querySelector('[data-del-dive]')!.addEventListener('click', async () => {
-        await this.repo.deleteDive(d.id);
-        if (this.activeDiveId === d.id) this.activeDiveId = null;
-        await this.render();
+      item.querySelector('[data-del-dive]')!.addEventListener('click', () => {
+        openDeleteDiveDialog({
+          repo: this.repo,
+          diveId: d.id,
+          name: d.name,
+          onDeleted: () => {
+            if (this.activeDiveId === d.id) this.activeDiveId = null;
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
       });
       container.appendChild(item);
     }

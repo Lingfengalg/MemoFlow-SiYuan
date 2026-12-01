@@ -5,7 +5,7 @@ import {
   type PushQueuePriority,
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
-import { openDeleteNodesDialog } from './DeleteConfirmModal.js';
+import { openDeleteDiveDialog, openDeleteNodesDialog } from './DeleteConfirmModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
 
 function escapeHtml(s: string): string {
@@ -104,8 +104,11 @@ export function renderKnowledgeTreePanel(options: {
       card.style.marginBottom = '0';
       card.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
-          <strong style="font-size:13px;">${escapeHtml(dp.name)}</strong>
-          <button class="mf-btn mf-btn--primary mf-dp-enter" style="padding:3px 9px;font-size:12px;" type="button">深潜学习 (${dp.dueToday})</button>
+          <strong style="font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(dp.name)}</strong>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button class="mf-btn mf-btn--primary mf-dp-enter" style="padding:3px 9px;font-size:12px;" type="button">深潜学习 (${dp.dueToday})</button>
+            <button class="mf-btn mf-btn--danger mf-dp-del" style="padding:3px 8px;font-size:12px;" type="button">🗑 删除</button>
+          </div>
         </div>
         <div class="mf-progress-track"><div class="mf-progress-fill" style="width:${pct}%;"></div></div>
         <div style="font-size:12px;color:var(--b3-theme-on-surface);margin-top:6px;">
@@ -113,6 +116,14 @@ export function renderKnowledgeTreePanel(options: {
         </div>
       `;
       card.querySelector('.mf-dp-enter')!.addEventListener('click', () => options.onEnterDive(dp.diveId));
+      card.querySelector('.mf-dp-del')!.addEventListener('click', () => {
+        openDeleteDiveDialog({
+          repo,
+          diveId: dp.diveId,
+          name: dp.name,
+          onDeleted: options.onMutated,
+        });
+      });
       grid.appendChild(card);
     }
     diveSec.appendChild(grid);

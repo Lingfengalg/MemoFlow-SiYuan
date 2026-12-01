@@ -194,6 +194,81 @@ html[data-theme-mode="dark"] {
   gap: 4px;
 }
 
+.mf-queue-rail-foot {
+  padding: 8px;
+  border-top: 1px solid var(--b3-border-color);
+  display: flex;
+  gap: 5px;
+}
+
+/* Native SiYuan Protyle Incremental Reading Top Bar */
+.mf-native-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 14px;
+  background: var(--b3-theme-surface);
+  border-bottom: 1px solid var(--b3-border-color);
+  font-size: 12px;
+  z-index: 5;
+}
+
+/* Dock Native Queue Controller */
+.mf-dock-q-list {
+  max-height: 220px;
+  overflow-y: auto;
+  border-radius: 8px;
+  border: 1px solid var(--b3-border-color);
+  background: var(--b3-theme-surface);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mf-dock-q-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.mf-dock-q-item:hover {
+  background: var(--b3-theme-background);
+  border-color: var(--b3-border-color);
+}
+
+.mf-dock-q-item.is-current {
+  background: var(--mf-accent-tint);
+  border-color: var(--mf-accent);
+}
+
+.mf-dock-mini-btn {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--b3-theme-on-surface);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.mf-dock-mini-btn:hover {
+  opacity: 1;
+  background: var(--b3-theme-background);
+}
+
+.mf-dock-mini-btn--del:hover {
+  color: var(--mf-danger);
+  background: rgba(166, 38, 38, 0.14);
+}
+
 .mf-q-row {
   display: flex;
   align-items: flex-start;
