@@ -11,6 +11,7 @@ import {
   type WorkloadBucket,
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
+import { openDeleteNodesDialog } from './DeleteConfirmModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
 
 function escapeHtml(s: string): string {
@@ -102,10 +103,21 @@ export function renderScheduleBoardPanel(options: {
           ? `<button id="mf-sched-undo" class="mf-btn mf-btn--danger" type="button">撤销上次顺延/打散 (${repo.state.lastPostponeUndo.changes.length})</button>`
           : ''
       }
+      <button id="mf-sched-cleanup" class="mf-btn" title="自动扫描并清理思源里已经删除的文档/块残留" type="button">🧹 清理孤儿项</button>
       <button id="mf-sched-toggle-rules" class="mf-btn ${uiState.showRulesDrawer ? 'mf-btn--primary' : ''}" type="button">⚙ 调度规则调参</button>
     </div>
   `;
   container.appendChild(topBar);
+
+  topBar.querySelector('#mf-sched-cleanup')!.addEventListener('click', async () => {
+    const removed = await repo.cleanupOrphanNodes();
+    showMessage(
+      removed.length > 0
+        ? `已清理 ${removed.length} 条失效孤儿项（对应思源文档已不存在）`
+        : '所有排程节点对应的思源文档均完好无损，无需清理。',
+    );
+    if (removed.length > 0) options.onMutated();
+  });
 
   topBar.querySelector('#mf-sched-toggle-rules')!.addEventListener('click', () => {
     uiState.showRulesDrawer = !uiState.showRulesDrawer;
@@ -490,7 +502,8 @@ export function renderScheduleBoardPanel(options: {
             </select>`
           : ''
       }
-      <button id="mf-b-dismiss" class="mf-btn mf-btn--danger" type="button">批量归档</button>
+      <button id="mf-b-dismiss" class="mf-btn" type="button">批量归档</button>
+      <button id="mf-b-delete" class="mf-btn mf-btn--danger" type="button">🗑 批量删除…</button>
       <button id="mf-b-clear" class="mf-btn" type="button">清空勾选</button>
     `;
     container.appendChild(batchBar);
@@ -540,6 +553,17 @@ export function renderScheduleBoardPanel(options: {
       showMessage(`已归档 ${n} 项`);
       uiState.selectedBlockIds.clear();
       options.onMutated();
+    });
+    batchBar.querySelector('#mf-b-delete')!.addEventListener('click', () => {
+      openDeleteNodesDialog({
+        repo,
+        blockIds: selectedIds,
+        label: `所选 ${selectedIds.length} 项`,
+        onDeleted: () => {
+          uiState.selectedBlockIds.clear();
+          options.onMutated();
+        },
+      });
     });
     batchBar.querySelector('#mf-b-clear')!.addEventListener('click', () => {
       uiState.selectedBlockIds.clear();
@@ -617,6 +641,7 @@ export function renderScheduleBoardPanel(options: {
             : ''
         }
         <button class="mf-btn mf-row-open" style="padding:4px 9px;font-size:12px;" type="button">原块</button>
+        <button class="mf-btn mf-btn--danger mf-row-del" style="padding:4px 9px;font-size:12px;" type="button">删除</button>
       </div>
     `;
 
@@ -669,6 +694,18 @@ export function renderScheduleBoardPanel(options: {
 
     row.querySelector('.mf-row-open')!.addEventListener('click', () => {
       options.onOpenBlockInSiYuan(n.blockId);
+    });
+
+    row.querySelector('.mf-row-del')!.addEventListener('click', () => {
+      openDeleteNodesDialog({
+        repo,
+        blockIds: [n.blockId],
+        label: n.title,
+        onDeleted: () => {
+          uiState.selectedBlockIds.delete(n.blockId);
+          options.onMutated();
+        },
+      });
     });
 
     listWrap.appendChild(row);

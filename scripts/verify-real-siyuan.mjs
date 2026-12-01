@@ -575,7 +575,35 @@ try {
     assert.equal(undoneTriage, triageApplied.deferredChanges.length, 'Smart time triage rollover must be 1-click undoable');
   }
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.6.0 EXAM-GOAL/MOCK-TEST/SMART-TRIAGE) PASSED!', {
+  // 11. v0.6.1 Delete (queue-only & real SiYuan doc delete) + Orphan cleanup verification:
+  const delDocId = await api.createDocWithMd(notebookId, '/待删除测试文档', '# 待删除\n\n测试连同思源原文档彻底删除。');
+  for (let i = 0; i < 20; i++) {
+    if (await api.getBlockById(delDocId)) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  await repo.enrollBlockAsReading(delDocId);
+  assert.ok(repo.state.nodes[delDocId], 'Temp doc should be enrolled before delete');
+  const delRes = await repo.deleteNodes([delDocId], { alsoDeleteInSiYuan: true });
+  assert.equal(delRes.removedFromMemoFlow, 1);
+  assert.equal(delRes.deletedInSiYuan, 1);
+  assert.equal(repo.state.nodes[delDocId], undefined);
+
+  // Simulate user deleting a doc directly inside SiYuan sidebar -> cleanupOrphanNodes must detect & purge it
+  const orphanDocId = await api.createDocWithMd(notebookId, '/孤儿测试文档', '# 孤儿测试');
+  for (let i = 0; i < 20; i++) {
+    if (await api.getBlockById(orphanDocId)) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  await repo.enrollBlockAsReading(orphanDocId);
+  await api.deleteBlockOrDoc(orphanDocId);
+  for (let i = 0; i < 20; i++) {
+    if (!(await api.getBlockById(orphanDocId))) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const purgedOrphans = await repo.cleanupOrphanNodes();
+  assert.ok(purgedOrphans.includes(orphanDocId), 'cleanupOrphanNodes must purge deleted SiYuan doc');
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.6.1 DELETE/ORPHAN/PDF-JBIG2) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,

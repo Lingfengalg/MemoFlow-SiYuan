@@ -5,6 +5,7 @@ import {
   type PushQueuePriority,
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
+import { openDeleteNodesDialog } from './DeleteConfirmModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
 
 function escapeHtml(s: string): string {
@@ -184,13 +185,15 @@ export function renderKnowledgeTreePanel(options: {
                 ${PUSH_QUEUE_PRIORITIES.map((p) => `<option value="${p}">分支 P${p}</option>`).join('')}
               </select>
               <button class="mf-btn mf-t-dive" style="padding:3px 8px;font-size:12px;" type="button">分支 Dive</button>
-              <button class="mf-btn mf-t-sleep" style="padding:3px 8px;font-size:12px;" type="button">${isAsleep ? '唤醒' : '休眠'}</button>`
+              <button class="mf-btn mf-t-sleep" style="padding:3px 8px;font-size:12px;" type="button">${isAsleep ? '唤醒' : '休眠'}</button>
+              <button class="mf-btn mf-btn--danger mf-t-del-branch" style="padding:3px 8px;font-size:12px;" type="button">🗑 删整支</button>`
             : ''
         }
         ${
           item.node
             ? `<button class="mf-btn mf-t-inspect" style="padding:3px 8px;font-size:12px;" type="button">透视</button>
-               <button class="mf-btn mf-btn--primary mf-t-learn" style="padding:3px 8px;font-size:12px;" type="button">立刻学</button>`
+               <button class="mf-btn mf-btn--primary mf-t-learn" style="padding:3px 8px;font-size:12px;" type="button">立刻学</button>
+               ${!hasChildren ? `<button class="mf-btn mf-btn--danger mf-t-del-leaf" style="padding:3px 8px;font-size:12px;" type="button">🗑</button>` : ''}`
             : ''
         }
       </div>
@@ -220,6 +223,25 @@ export function renderKnowledgeTreePanel(options: {
       const asleep = await repo.toggleInactiveBranch(item.id);
       showMessage(asleep ? '已休眠此分支（退出推送流）' : '已唤醒此分支重新入队');
       options.onMutated();
+    });
+
+    row.querySelector('.mf-t-del-branch')?.addEventListener('click', () => {
+      openDeleteNodesDialog({
+        repo,
+        branchRootId: item.id,
+        label: item.title,
+        onDeleted: () => options.onMutated(),
+      });
+    });
+
+    row.querySelector('.mf-t-del-leaf')?.addEventListener('click', () => {
+      if (!item.node) return;
+      openDeleteNodesDialog({
+        repo,
+        blockIds: [item.node.blockId],
+        label: item.node.title,
+        onDeleted: () => options.onMutated(),
+      });
     });
 
     row.querySelector('.mf-t-inspect')?.addEventListener('click', () => {

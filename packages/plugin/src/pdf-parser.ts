@@ -53,13 +53,25 @@ export async function parsePdfToChapterPlan(
   const dataCopy = new Uint8Array(bytes.byteLength);
   dataCopy.set(bytes);
 
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : '';
+  const pdfjsBase = `${origin}/plugins/memoflow-siyuan/pdfjs/`;
   const loadingTask = pdfjsLib.getDocument({
     data: dataCopy,
     useSystemFonts: true,
     isEvalSupported: false,
-    // In Node headless tests, run without worker fetch; in browser SiYuan, use bundled workerSrc
-    ...(typeof window === 'undefined' ? { disableWorker: true } : {}),
-  } as Parameters<typeof pdfjsLib.getDocument>[0]);
+    ...(typeof window === 'undefined'
+      ? { disableWorker: true }
+      : {
+          cMapUrl: `${pdfjsBase}cmaps/`,
+          cMapPacked: true,
+          standardFontDataUrl: `${pdfjsBase}standard_fonts/`,
+          wasmUrl: `${pdfjsBase}wasm/`,
+          iccUrl: `${pdfjsBase}iccs/`,
+        }),
+  } as unknown as Parameters<typeof pdfjsLib.getDocument>[0]);
 
   const pdf = await loadingTask.promise;
   try {

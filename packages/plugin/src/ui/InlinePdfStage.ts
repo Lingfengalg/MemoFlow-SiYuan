@@ -42,7 +42,7 @@ export function mountInlinePdfStage(options: {
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
   let currentPage = Math.max(1, node.sourceAnchor?.pdfPage ?? 1);
   let totalPages = 1;
-  let zoom = 1.25;
+  let zoom = 0; // auto-fit container width on first render
   let rendering = false;
   let cropRect: { x: number; y: number; w: number; h: number } | null = null;
 
@@ -120,6 +120,16 @@ export function mountInlinePdfStage(options: {
       const page = await pdfDoc.getPage(clamped);
       if (destroyed) return;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const vpEl = wrap.querySelector('#mf-pdf-vp') as HTMLDivElement | null;
+      const baseVp = page.getViewport({ scale: 1 });
+      if (zoom <= 0 && vpEl && vpEl.clientWidth > 160) {
+        zoom = Math.max(0.65, Math.min(1.6, Number(((vpEl.clientWidth - 36) / Math.max(1, baseVp.width)).toFixed(2))));
+        zoomLbl.textContent = `${Math.round(zoom * 100)}%`;
+      } else if (zoom <= 0) {
+        zoom = 1.0;
+        zoomLbl.textContent = '100%';
+      }
+
       const viewport = page.getViewport({ scale: zoom });
       canvas.width = Math.floor(viewport.width * dpr);
       canvas.height = Math.floor(viewport.height * dpr);
@@ -128,8 +138,15 @@ export function mountInlinePdfStage(options: {
 
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({
+          canvasContext: ctx,
+          viewport,
+          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+          canvas,
+        }).promise;
       }
 
       statusEl.style.display = 'none';
@@ -286,7 +303,20 @@ export function mountInlinePdfStage(options: {
     try {
       const bytes = await repo.api.getFileBinary(pdfAssetPath);
       if (destroyed) return;
-      loadingTask = pdfjsLib.getDocument({ data: bytes });
+      const origin =
+        typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : '';
+      const pdfjsBase = `${origin}/plugins/memoflow-siyuan/pdfjs/`;
+      loadingTask = pdfjsLib.getDocument({
+        data: bytes,
+        cMapUrl: `${pdfjsBase}cmaps/`,
+        cMapPacked: true,
+        standardFontDataUrl: `${pdfjsBase}standard_fonts/`,
+        wasmUrl: `${pdfjsBase}wasm/`,
+        iccUrl: `${pdfjsBase}iccs/`,
+        useSystemFonts: true,
+      });
       pdfDoc = await loadingTask.promise;
       if (destroyed) {
         await loadingTask.destroy();

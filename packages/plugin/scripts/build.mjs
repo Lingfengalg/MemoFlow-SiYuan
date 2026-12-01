@@ -38,6 +38,14 @@ const pdfWorkerSrc = join(repoRoot, 'node_modules/pdfjs-dist/legacy/build/pdf.wo
 if (existsSync(pdfWorkerSrc)) {
   cpSync(pdfWorkerSrc, join(distDir, 'pdf.worker.min.mjs'));
 }
+// Copy pdf.js WASM decoders (JBIG2/OpenJPEG/QCMS), CJK CMaps, standard fonts & ICC profiles
+// so scanned & Chinese PDFs render crisply offline inside SiYuan!
+for (const sub of ['wasm', 'cmaps', 'standard_fonts', 'iccs']) {
+  const srcSub = join(repoRoot, 'node_modules/pdfjs-dist', sub);
+  if (existsSync(srcSub)) {
+    cpSync(srcSub, join(distDir, 'pdfjs', sub), { recursive: true });
+  }
+}
 if (existsSync(join(repoRoot, 'README.md'))) {
   cpSync(join(repoRoot, 'README.md'), join(distDir, 'README.md'));
   cpSync(join(repoRoot, 'README.md'), join(distDir, 'README.zh-CN.md'));

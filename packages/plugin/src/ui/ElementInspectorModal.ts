@@ -1,6 +1,7 @@
 import { Dialog, showMessage } from 'siyuan';
 import { formatIntervalShort, PUSH_QUEUE_PRIORITIES, type PushQueuePriority } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
+import { openDeleteNodesDialog } from './DeleteConfirmModal.js';
 
 function escapeHtml(s: string): string {
   return s
@@ -102,6 +103,9 @@ export async function openElementInspectorModal(options: {
           </div>
           <div style="font-size:12px;color:var(--b3-theme-on-surface);margin-top:8px;">
             已推进/复习 <strong>${node.reps}</strong> 次 · 遗忘 <strong>${node.lapses}</strong> 次 · 下次排期：${effDue ? new Date(effDue).toLocaleString('zh-CN') : '未排期'}
+          </div>
+          <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--b3-border-color);display:flex;justify-content:flex-end;">
+            <button id="mf-ins-delete" class="mf-btn mf-btn--danger" type="button">🗑 删除 / 移出队列…</button>
           </div>
         </div>
 
@@ -219,6 +223,16 @@ export async function openElementInspectorModal(options: {
     dialog.destroy();
     options.onMutated();
     options.onFocusBlock(node.blockId);
+  });
+
+  el.querySelector('#mf-ins-delete')!.addEventListener('click', () => {
+    dialog.destroy();
+    openDeleteNodesDialog({
+      repo: options.repo,
+      blockIds: [node.blockId],
+      label: node.title,
+      onDeleted: () => options.onMutated(),
+    });
   });
 
   el.querySelectorAll<HTMLButtonElement>('[data-jump-node]').forEach((btn) => {

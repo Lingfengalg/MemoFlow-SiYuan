@@ -349,14 +349,23 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
   }
 
   private openBlockInSiYuan(blockId: string): void {
-    if (this.isMobile) {
-      openMobileFileById(this.app, blockId);
-      return;
-    }
-    openTab({
-      app: this.app,
-      doc: { id: blockId },
-    });
+    void (async () => {
+      const exists = await this.repo.api.getBlockById(blockId).catch(() => null);
+      if (!exists) {
+        await this.repo.deleteNodes([blockId], { alsoDeleteInSiYuan: false }).catch(() => {});
+        showMessage('原思源文档/块已被删除，已自动将该失效条目标记清理出队列');
+        await this.refreshAllViews();
+        return;
+      }
+      if (this.isMobile) {
+        openMobileFileById(this.app, blockId);
+        return;
+      }
+      openTab({
+        app: this.app,
+        doc: { id: blockId },
+      });
+    })();
   }
 
   private getCurrentCursorBlockId(): string | null {

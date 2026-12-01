@@ -126,7 +126,10 @@ export async function openPdfAutoImportModal(options: {
     isLocalFile = true;
     resolvedPdfAssetPath = '';
     if (!titleInput.value.trim()) {
-      titleInput.value = f.name.replace(/\.pdf$/i, '');
+      titleInput.value = f.name
+        .replace(/\.pdf$/i, '')
+        .replace(/\s*\([^)]*(?:z-lib|1lib|anna|libgen)[^)]*\)/gi, '')
+        .trim();
     }
     statusEl.textContent = `已选择本地 PDF：${f.name}（${(f.size / 1024 / 1024).toFixed(1)} MB）`;
   });

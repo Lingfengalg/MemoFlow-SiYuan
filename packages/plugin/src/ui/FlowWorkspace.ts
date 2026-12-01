@@ -16,6 +16,7 @@ import {
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ClozeModal.js';
+import { openDeleteNodesDialog } from './DeleteConfirmModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
 import { renderExamGoalPanel } from './ExamGoalPanel.js';
 import { openExternalImportModal } from './ExternalImportModal.js';
@@ -34,6 +35,7 @@ import {
   escapeHtml,
   renderFormulaClozeHtml,
   renderMemoMarkdownHtml,
+  splitDisplayTitle,
 } from './render-helpers.js';
 
 export interface FlowWorkspaceCallbacks {
@@ -677,10 +679,12 @@ export class FlowWorkspaceController {
         entry.stream === 'reading' && (entry.node.readingScrollRatio ?? 0) > 0.02
           ? `<span>${Math.round((entry.node.readingScrollRatio ?? 0) * 100)}%</span>`
           : '';
+      const disp = splitDisplayTitle(entry.node.title);
       btn.innerHTML = `
         <span class="mf-q-idx mf-tabular">#${idx + 1}</span>
         <div style="flex:1;min-width:0;">
-          <div class="mf-q-title">${escapeHtml(entry.node.title)}</div>
+          <div class="mf-q-title" title="${escapeHtml(entry.node.title)}">${escapeHtml(disp.primary)}</div>
+          ${disp.secondary ? `<div class="mf-q-book">${escapeHtml(disp.secondary)}</div>` : ''}
           <div class="mf-q-sub">
             <span>${streamTag}</span>
             <span style="${entry.isAbsolutePriority ? 'color:var(--mf-danger);font-weight:700;' : ''}">${reasonTag}</span>
@@ -690,7 +694,21 @@ export class FlowWorkspaceController {
             ${entry.node.reps > 0 ? `<span>第${entry.node.reps + 1}次</span>` : '<span>新</span>'}
           </div>
         </div>
+        <span class="mf-q-del-btn" title="删除 / 移出队列">×</span>
       `;
+      btn.querySelector('.mf-q-del-btn')!.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openDeleteNodesDialog({
+          repo: this.repo,
+          blockIds: [entry.blockId],
+          label: disp.primary,
+          onDeleted: () => {
+            if (this.selectedBlockId === entry.blockId) this.selectedBlockId = null;
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
+      });
       btn.addEventListener('click', () => {
         this.selectedBlockId = entry.blockId;
         this.mobileRailOpen = false;
@@ -996,8 +1014,9 @@ export class FlowWorkspaceController {
         <button class="mf-btn" id="mf-act-image-cloze" type="button">图片遮挡</button>
         <button class="mf-btn" id="mf-act-ai" type="button">发给 AI 伴读</button>
         <button class="mf-btn" id="mf-act-jump" type="button">打开原思源块</button>
-        <button class="mf-btn mf-btn--danger" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>
+        <button class="mf-btn" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>
         <button class="mf-btn" id="mf-act-sleep" type="button">休眠此文档分支</button>
+        <button class="mf-btn mf-btn--danger" id="mf-act-delete" type="button">🗑 删除</button>
       `;
       container.appendChild(bar);
 
@@ -1090,6 +1109,19 @@ export class FlowWorkspaceController {
         this.callbacks.onStateChanged();
         await this.render();
       });
+
+      bar.querySelector('#mf-act-delete')!.addEventListener('click', () => {
+        openDeleteNodesDialog({
+          repo: this.repo,
+          blockIds: [node.blockId],
+          label: splitDisplayTitle(node.title).primary,
+          onDeleted: () => {
+            if (this.selectedBlockId === node.blockId) this.selectedBlockId = null;
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
+      });
     } else {
       // FSRS Card rendering (QA / Text Cloze / Formula Cloze / Image Occlusion)
       const group = node.clozeGroup ?? 1;
@@ -1133,6 +1165,7 @@ export class FlowWorkspaceController {
           </select>
           <button class="mf-btn" id="mf-card-ai" type="button">发给 AI 讲解</button>
           <button class="mf-btn" id="mf-card-jump" type="button">打开原思源块</button>
+          <button class="mf-btn mf-btn--danger" id="mf-card-delete" type="button">🗑 删除</button>
         `;
         container.appendChild(revealBar);
         revealBar.querySelector('#mf-reveal-btn')!.addEventListener('click', () => {
@@ -1157,6 +1190,19 @@ export class FlowWorkspaceController {
         revealBar.querySelector('#mf-card-jump')!.addEventListener('click', () =>
           this.callbacks.onOpenBlock(node.sourceAnchor?.blockId || node.blockId),
         );
+        revealBar.querySelector('#mf-card-delete')!.addEventListener('click', () => {
+          openDeleteNodesDialog({
+            repo: this.repo,
+            blockIds: [node.blockId],
+            label: node.title,
+            onDeleted: () => {
+              if (this.selectedBlockId === node.blockId) this.selectedBlockId = null;
+              this.revealed = false;
+              this.callbacks.onStateChanged();
+              void this.render();
+            },
+          });
+        });
       } else {
         const previews = previewFsrsIntervals(
           node.fsrs,

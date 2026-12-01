@@ -176,10 +176,41 @@ export class SiYuanKernelClient implements SiYuanApiTransport {
         id: docId,
       });
       if (!data || typeof data.content !== 'string') return null;
-      return { hPath: data.hPath ?? '', content: data.content };
+      const cleaned = data.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, '').trim();
+      return { hPath: data.hPath ?? '', content: cleaned };
     } catch {
       return null;
     }
+  }
+
+  public async deleteBlockOrDoc(blockId: string): Promise<boolean> {
+    const blk = await this.getBlockById(blockId).catch(() => null);
+    if (!blk) return false;
+    try {
+      if (blk.type === 'd') {
+        await this.postJson('/api/filetree/removeDocByID', { id: blockId });
+      } else {
+        await this.postJson('/api/block/deleteBlock', { id: blockId });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async findExistingBlockIds(blockIds: string[]): Promise<Set<string>> {
+    const existing = new Set<string>();
+    const unique = [...new Set(blockIds.filter(Boolean))];
+    const chunkSize = 80;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const slice = unique.slice(i, i + chunkSize);
+      const inClause = slice.map((id) => `'${id.replace(/'/g, "''")}'`).join(',');
+      const rows = await this.querySql(`SELECT id FROM blocks WHERE id IN (${inClause})`).catch(() => []);
+      for (const r of rows) {
+        if (r?.id) existing.add(r.id);
+      }
+    }
+    return existing;
   }
 
   public async listPdfAssets(): Promise<string[]> {

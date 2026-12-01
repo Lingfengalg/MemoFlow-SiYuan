@@ -1141,6 +1141,79 @@ export class MemoFlowRepository {
     return node;
   }
 
+  public async deleteNodes(
+    blockIds: string[],
+    options: { alsoDeleteInSiYuan?: boolean } = {},
+  ): Promise<{ removedFromMemoFlow: number; deletedInSiYuan: number }> {
+    await this.load();
+    const idSet = new Set(blockIds.filter(Boolean));
+    let removedFromMemoFlow = 0;
+    let deletedInSiYuan = 0;
+
+    for (const id of idSet) {
+      if (this.state.nodes[id]) {
+        delete this.state.nodes[id];
+        removedFromMemoFlow += 1;
+      }
+      if (options.alsoDeleteInSiYuan) {
+        const ok = await this.api.deleteBlockOrDoc(id);
+        if (ok) deletedInSiYuan += 1;
+      } else {
+        await this.api
+          .setBlockAttrs(id, {
+            'custom-mf-kind': '',
+            'custom-mf-lifecycle': '',
+            'custom-mf-priority': '',
+            'custom-mf-due': '',
+          })
+          .catch(() => {});
+      }
+    }
+
+    this.state.sessionFailedBlockIds = this.state.sessionFailedBlockIds.filter((id) => !idSet.has(id));
+    this.state.inactiveRootIds = this.state.inactiveRootIds.filter((id) => !idSet.has(id));
+    for (const dive of Object.values(this.state.dives)) {
+      dive.sourceIds = dive.sourceIds.filter((sid) => !idSet.has(sid));
+    }
+    for (const goal of Object.values(this.state.examGoals)) {
+      goal.sourceIds = goal.sourceIds.filter((sid) => !idSet.has(sid));
+    }
+    if (this.state.lastPostponeUndo) {
+      this.state.lastPostponeUndo.changes = this.state.lastPostponeUndo.changes.filter((c) => !idSet.has(c.blockId));
+      if (this.state.lastPostponeUndo.changes.length === 0) this.state.lastPostponeUndo = null;
+    }
+
+    await this.saveState();
+    return { removedFromMemoFlow, deletedInSiYuan };
+  }
+
+  public async deleteBranch(
+    branchRootId: string,
+    options: { alsoDeleteInSiYuan?: boolean } = {},
+  ): Promise<{ removedFromMemoFlow: number; deletedInSiYuan: number }> {
+    await this.load();
+    const matched = Object.values(this.state.nodes)
+      .filter((n) => n.blockId === branchRootId || n.parentBlockId === branchRootId || n.pathNodeIds.includes(branchRootId))
+      .map((n) => n.blockId);
+    const idsToRemove = [...new Set([...matched, branchRootId])];
+    return this.deleteNodes(idsToRemove, options);
+  }
+
+  public async cleanupOrphanNodes(): Promise<string[]> {
+    await this.load();
+    const allIds = Object.keys(this.state.nodes);
+    if (allIds.length === 0) return [];
+    const existing = await this.api.findExistingBlockIds(allIds);
+    if (existing.size === 0) {
+      const probe = await this.api.listNotebooks().catch(() => null);
+      if (!probe) return [];
+    }
+    const orphanIds = allIds.filter((id) => !existing.has(id));
+    if (orphanIds.length === 0) return [];
+    await this.deleteNodes(orphanIds, { alsoDeleteInSiYuan: false });
+    return orphanIds;
+  }
+
   public async bringNodeToToday(blockId: string, nowMs = Date.now()): Promise<IrNodeRecord> {
     await this.load();
     const node = this.state.nodes[blockId];
@@ -1907,6 +1980,9 @@ export class MemoFlowRepository {
     await this.load();
     const auto = this.state.automation;
     const autoEnrolledIds: string[] = [];
+
+    // 0. Silently purge orphaned nodes whose underlying SiYuan doc/block was deleted by the user
+    await this.cleanupOrphanNodes().catch(() => []);
 
     // 1. Auto-enroll new docs inside watched notebooks
     for (const nbId of auto.watchedNotebookIds) {

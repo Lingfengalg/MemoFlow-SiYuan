@@ -27,18 +27,29 @@ export function renderLatexToHtml(latex: string, displayMode = true): string {
   }
 }
 
+export function splitDisplayTitle(fullTitle: string): { primary: string; secondary: string | null } {
+  const idx = fullTitle.lastIndexOf(' · ');
+  if (idx > 0 && idx < fullTitle.length - 3) {
+    return {
+      primary: fullTitle.slice(idx + 3).trim(),
+      secondary: fullTitle.slice(0, idx).trim(),
+    };
+  }
+  return { primary: fullTitle, secondary: null };
+}
+
 /**
- * Lightweight, XSS-safe Markdown + KaTeX + SiYuan asset image renderer for Flow reading & cards.
+ * Lightweight, XSS-safe Markdown + KaTeX + SiYuan asset renderer for Flow reading & cards.
  */
 export function renderMemoMarkdownHtml(
   rawMd: string,
   options?: { clozeGroup?: number; revealCloze?: boolean; extractedQuotes?: string[] },
 ): string {
+  const cleanedRaw = rawMd.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, '');
   let text = options?.clozeGroup
-    ? renderTextClozeMarkdown(rawMd, options.clozeGroup, Boolean(options.revealCloze))
-    : rawMd;
+    ? renderTextClozeMarkdown(cleanedRaw, options.clozeGroup, Boolean(options.revealCloze))
+    : cleanedRaw;
 
-  // Stash already-safe cloze tags created by renderTextClozeMarkdown
   const placeholders: string[] = [];
   const stash = (html: string): string => {
     const idx = placeholders.length;
@@ -48,25 +59,27 @@ export function renderMemoMarkdownHtml(
 
   text = text.replace(/<(mark|span) class="mf-cloze-(reveal|blank)">[\s\S]*?<\/\1>/g, (m) => stash(m));
 
-  // Display math $$...$$
   text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_m, expr: string) =>
     stash(`<div class="mf-formula-inline">${renderLatexToHtml(expr.trim(), true)}</div>`),
   );
 
-  // Inline math $...$
   text = text.replace(/\$([^\n$]+?)\$/g, (_m, expr: string) =>
     stash(renderLatexToHtml(expr.trim(), false)),
   );
 
-  // SiYuan asset images ![alt](assets/...)
   text = text.replace(/!\[([^\]]*)\]\((assets\/[^)\s]+)\)/g, (_m, alt: string, path: string) =>
     stash(`<img src="/${escapeHtml(path)}" alt="${escapeHtml(alt)}" loading="lazy" />`),
   );
 
-  // Escape everything else safely
+  text = text.replace(/\[([^\]]+)\]\((assets\/[^)\s]+|https?:\/\/[^)\s]+)\)/g, (_m, label: string, href: string) => {
+    const safeHref = href.startsWith('assets/') ? `/${escapeHtml(href)}` : escapeHtml(href);
+    return stash(
+      `<a class="mf-md-link" href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`,
+    );
+  });
+
   let html = escapeHtml(text);
 
-  // Highlight previously extracted quotes (SuperMemo anti-duplicate extract cue)
   if (options?.extractedQuotes && options.extractedQuotes.length > 0) {
     const sortedQuotes = [...options.extractedQuotes]
       .map((q) => q.trim())
@@ -83,12 +96,21 @@ export function renderMemoMarkdownHtml(
     }
   }
 
-  // Basic inline markdown: bold, inline code, SiYuan block ref ((id "label"))
+  html = html
+    .split('\n')
+    .map((line) => {
+      if (/^###\s+/.test(line)) return `<div class="mf-md-h3">${line.replace(/^###\s+/, '')}</div>`;
+      if (/^##\s+/.test(line)) return `<div class="mf-md-h2">${line.replace(/^##\s+/, '')}</div>`;
+      if (/^#\s+/.test(line)) return `<div class="mf-md-h1">${line.replace(/^#\s+/, '')}</div>`;
+      if (/^&gt;\s?/.test(line)) return `<div class="mf-md-quote">${line.replace(/^&gt;\s?/, '')}</div>`;
+      return line;
+    })
+    .join('\n');
+
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
   html = html.replace(/\(\(([0-9a-zA-Z-]+)\s+&quot;([^&]+)&quot;\)\)/g, '<span class="mf-badge">↗ $2</span>');
 
-  // Restore stashed HTML
   html = html.replace(/@@MF_HTML_(\d+)@@/g, (_m, idxStr: string) => placeholders[Number(idxStr)] ?? '');
   return html;
 }
