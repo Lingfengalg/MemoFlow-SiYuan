@@ -1,6 +1,6 @@
 {
   "name": "memoflow-siyuan",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "type": "module",
   "description": "Foliole-inspired incremental reading, FSRS-6 unified flow, formula/image cloze, Luogu 04:00 heatmap, and Antigravity MCP AI companion for SiYuan Note.",

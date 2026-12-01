@@ -72,9 +72,23 @@ export function renderMemoMarkdownHtml(
   );
 
   text = text.replace(/\[([^\]]+)\]\((assets\/[^)\s]+|https?:\/\/[^)\s]+)\)/g, (_m, label: string, href: string) => {
-    const safeHref = href.startsWith('assets/') ? `/${escapeHtml(href)}` : escapeHtml(href);
+    if (href.startsWith('assets/')) {
+      const hashIdx = href.indexOf('#');
+      const rawAsset = hashIdx === -1 ? href : href.slice(0, hashIdx);
+      const hashPart = hashIdx === -1 ? '' : href.slice(hashIdx + 1);
+      const pageMatch = hashPart.match(/page=(\d+)/i);
+      const pageNum = pageMatch ? Math.max(1, Number(pageMatch[1])) : 1;
+      if (/\.pdf$/i.test(rawAsset)) {
+        return stash(
+          `<a class="mf-md-link mf-pdf-link" href="javascript:void(0)" data-mf-pdf-asset="${escapeHtml(rawAsset)}" data-mf-pdf-page="${pageNum}">📄 ${escapeHtml(label)}</a>`,
+        );
+      }
+      return stash(
+        `<a class="mf-md-link" href="javascript:void(0)" data-mf-asset-path="${escapeHtml(rawAsset)}">${escapeHtml(label)}</a>`,
+      );
+    }
     return stash(
-      `<a class="mf-md-link" href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`,
+      `<a class="mf-md-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`,
     );
   });
 

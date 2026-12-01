@@ -85,6 +85,33 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     this.scheduleAutoTrack();
   };
 
+  /**
+   * Intercepts clicks on rendered `assets/*.pdf` (and other `assets/*`) links inside MemoFlow panels
+   * so they ALWAYS open inside SiYuan's built-in native PDF/asset tab instead of launching an external browser!
+   */
+  private onDocumentMemoLinkClick = (e: MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const pdfLink = target.closest<HTMLElement>('[data-mf-pdf-asset]');
+    if (pdfLink) {
+      e.preventDefault();
+      e.stopPropagation();
+      const assetPath = pdfLink.dataset.mfPdfAsset;
+      const page = Math.max(1, Number(pdfLink.dataset.mfPdfPage) || 1);
+      if (assetPath) this.openPdfInSiYuan(assetPath, page);
+      return;
+    }
+    const assetLink = target.closest<HTMLElement>('[data-mf-asset-path]');
+    if (assetLink) {
+      e.preventDefault();
+      e.stopPropagation();
+      const assetPath = assetLink.dataset.mfAssetPath?.replace(/^\/+/, '');
+      if (assetPath && !this.isMobile) {
+        openTab({ app: this.app, asset: { path: assetPath }, position: 'right' });
+      }
+    }
+  };
+
   private async runAutoTrackOnce(): Promise<void> {
     if (!this.repo.state.automation.autoTrackAnchor) return;
     const blockId = this.getCurrentCursorBlockId();
@@ -464,6 +491,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     this.eventBus.on('loaded-protyle-static', this.onProtyleActivity);
     document.addEventListener('pointerup', this.onDocumentPointerOrKey, true);
     document.addEventListener('keyup', this.onDocumentPointerOrKey, true);
+    document.addEventListener('click', this.onDocumentMemoLinkClick, true);
 
     // 6b. Watch SiYuan native PDF viewers (.pdf__outer) and inject 1-click AI Explain & Summarize-to-Cards buttons!
     if (typeof MutationObserver !== 'undefined') {
@@ -487,6 +515,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     this.eventBus.off('loaded-protyle-static', this.onProtyleActivity);
     document.removeEventListener('pointerup', this.onDocumentPointerOrKey, true);
     document.removeEventListener('keyup', this.onDocumentPointerOrKey, true);
+    document.removeEventListener('click', this.onDocumentMemoLinkClick, true);
     if (this.autoTrackTimer !== null) window.clearTimeout(this.autoTrackTimer);
     if (this.autoSweepTimer !== null) window.clearInterval(this.autoSweepTimer);
     if (this.pdfScanTimer !== null) window.clearTimeout(this.pdfScanTimer);
