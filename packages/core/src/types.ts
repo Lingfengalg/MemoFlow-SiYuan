@@ -6,6 +6,7 @@ export type RegularPushQueuePriority = (typeof REGULAR_PUSH_QUEUE_PRIORITIES)[nu
 
 export type NodeKind = 'topic' | 'excerpt' | 'item' | 'exercise';
 export type NodeLifecycle = 'active' | 'dismissed' | 'inactive' | 'draft';
+export type ReadingMode = 'sequential' | 'incremental';
 export type PushQueueStream = 'reading' | 'fsrs';
 export type ReviewSessionMode = 'recommended' | 'review-first' | 'reading-only';
 export type ClozeKind = 'qa' | 'text' | 'formula' | 'image';
@@ -120,6 +121,12 @@ export interface IrNodeRecord {
   readingNote?: string;
   /** Optional 1-based chapter/section order inside a sequential book or split document */
   sequenceOrder?: number;
+  /**
+   * 'sequential': linear textbook chapter — read front-to-back once (finish -> dismiss & unlock next chapter;
+   *   only your extracted excerpts, annotations & flashcards enter spaced repetition!).
+   * 'incremental': classic SuperMemo/Foliole topic that cycles back repeatedly.
+   */
+  readingMode?: ReadingMode;
   /** Exact quotes already extracted/clozed from this Topic so prose can highlight them (anti-duplicate IR) */
   extractedQuotes?: string[];
   /** FSRS card snapshot (for item / exercise) */

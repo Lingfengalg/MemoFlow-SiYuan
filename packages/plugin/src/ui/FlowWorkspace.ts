@@ -300,6 +300,20 @@ export class FlowWorkspaceController {
 
   private async handleAdvanceReading(blockId: string): Promise<void> {
     const ratio = this.computeCurrentScrollRatio();
+    const node = this.repo.state.nodes[blockId];
+    if (this.repo.isSequentialBookNode(node)) {
+      const res = await this.repo.completeSequentialChapterAndAdvanceNext(blockId, { scrollRatio: ratio });
+      this.revealed = false;
+      this.selectedBlockId = res.nextChapter ? res.nextChapter.blockId : null;
+      showMessage(
+        res.nextChapter
+          ? `✅ 本节已读完（不再重复推原书）→ 下一节：${splitDisplayTitle(res.nextChapter.title).primary}`
+          : '🎉 恭喜！本书所有章节已全部顺序读完！',
+      );
+      this.callbacks.onStateChanged();
+      await this.render();
+      return;
+    }
     const updated = await this.repo.advanceReading(blockId, ratio);
     this.revealed = false;
     if (this.selectedBlockId === blockId) this.selectedBlockId = null;
@@ -309,6 +323,7 @@ export class FlowWorkspaceController {
   }
 
   private async handleSkipNode(blockId: string): Promise<void> {
+    const isSeq = this.repo.isSequentialBookNode(this.repo.state.nodes[blockId]);
     const res = await this.repo.skipNodeAndPullNext(blockId, {
       diveId: this.activeDiveId,
       examGoalId: this.activeExamGoalId,
@@ -317,8 +332,12 @@ export class FlowWorkspaceController {
     this.selectedBlockId = res.pulledNode ? res.pulledNode.blockId : null;
     showMessage(
       res.pulledNode
-        ? `已跳过今天，并提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
-        : '已跳过今天（+1 天，可撤销）',
+        ? isSeq
+          ? `已跳过此节 → 下一节：${splitDisplayTitle(res.pulledNode.title).primary}`
+          : `已跳过今天，并提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
+        : isSeq
+          ? '已跳过此节（本书已到最后一节）'
+          : '已跳过今天（+1 天，可撤销）',
     );
     this.callbacks.onStateChanged();
     await this.render();
@@ -1077,13 +1096,29 @@ export class FlowWorkspaceController {
       });
 
       const nextPreview = scheduleReadingAdvance(node, Date.now(), this.repo.state.rules);
+      const isSeq = this.repo.isSequentialBookNode(node);
+      const bookProg = isSeq ? this.repo.getBookProgress(node) : null;
       const bar = document.createElement('div');
       bar.className = 'mf-action-bar';
       bar.innerHTML = `
         <button class="mf-btn mf-btn--primary" id="mf-act-next" type="button">
-          推进并排程下次 (${formatIntervalShort(nextPreview.intervalMs)} · ${nextPreview.growthFactor}x)
+          ${
+            isSeq
+              ? `✅ 读完本节 → 下一节${bookProg ? ` (${bookProg.currentPosition}/${bookProg.totalChapters})` : ''}`
+              : `推进并排程下次 (${formatIntervalShort(nextPreview.intervalMs)} · ${nextPreview.growthFactor}x)`
+          }
         </button>
-        <button class="mf-btn" id="mf-act-skip" title="今天跳过，自动把后续顺延/排程项往前补位 (Alt+K)" type="button">⏭ 跳过补位 (Alt+K)</button>
+        ${
+          isSeq
+            ? `<button class="mf-btn" id="mf-act-reread" title="仅当这节很难，想几天后再重读整节时点击" type="button">🔁 稍后重读 (${formatIntervalShort(nextPreview.intervalMs)})</button>`
+            : ''
+        }
+        <button class="mf-btn" id="mf-act-skip" title="${isSeq ? '跳过此节（如序言/目录），直接解锁下一节 (Alt+K)' : '今天跳过，自动把后续顺延/排程项往前补位 (Alt+K)'}" type="button">${isSeq ? '⏭ 跳过此节 (Alt+K)' : '⏭ 跳过补位 (Alt+K)'}</button>
+        ${
+          node.kind === 'topic'
+            ? `<button class="mf-btn" id="mf-act-mode-toggle" title="切换本书阅读模式：顺序通读（读完不重复，仅复习摘录与闪卡） vs 渐进重读" type="button">${isSeq ? '📖 顺序通读中' : '🔁 渐进重读中'}</button>`
+            : ''
+        }
         <select class="mf-select" id="mf-act-snooze" title="快捷推迟 (SuperMemo Ctrl+J)">
           <option value="">快捷延迟…</option>
           <option value="1">延迟 +1天</option>
@@ -1103,7 +1138,7 @@ export class FlowWorkspaceController {
         <button class="mf-btn" id="mf-act-ai" type="button">同步伴读锚点</button>
         <button class="mf-btn" id="mf-act-jump" type="button">在思源原生阅读</button>
         ${live.pdfAsset && this.callbacks.onOpenPdf ? `<button class="mf-btn" id="mf-act-native-pdf" type="button">📄 思源原生开 PDF</button><button class="mf-btn" id="mf-act-pdf-annos" title="一键同步思源原生 PDF 高亮/矩形标注入队或转卡" type="button">📌 同步原生PDF标注</button>` : ''}
-        <button class="mf-btn" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>
+        ${!isSeq ? `<button class="mf-btn" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>` : ''}
         <button class="mf-btn" id="mf-act-sleep" type="button">休眠此文档分支</button>
         <button class="mf-btn mf-btn--danger" id="mf-act-delete" type="button">🗑 删除</button>
       `;
@@ -1115,6 +1150,26 @@ export class FlowWorkspaceController {
       };
 
       bar.querySelector('#mf-act-next')!.addEventListener('click', () => void this.handleAdvanceReading(node.blockId));
+      bar.querySelector('#mf-act-reread')?.addEventListener('click', async () => {
+        const ratio = this.computeCurrentScrollRatio();
+        const updated = await this.repo.advanceReading(node.blockId, ratio);
+        this.revealed = false;
+        if (this.selectedBlockId === node.blockId) this.selectedBlockId = null;
+        showMessage(`已安排稍后重读本节（${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后）`);
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
+      bar.querySelector('#mf-act-mode-toggle')?.addEventListener('click', async () => {
+        const nextMode = isSeq ? 'incremental' : 'sequential';
+        const cnt = await this.repo.setBookReadingMode(node.blockId, nextMode);
+        showMessage(
+          nextMode === 'sequential'
+            ? `已将本书 ${cnt} 节切为「📖 顺序通读」（从前往后读完即过，仅复习你记下的摘录和闪卡）`
+            : `已将本书 ${cnt} 节切为「🔁 渐进重读」（会按周期反复推送原书章节）`,
+        );
+        this.callbacks.onStateChanged();
+        await this.render();
+      });
       bar.querySelector('#mf-act-skip')!.addEventListener('click', () => void this.handleSkipNode(node.blockId));
       bar.querySelector('#mf-act-native-pdf')?.addEventListener('click', () => {
         if (live.pdfAsset) this.callbacks.onOpenPdf?.(live.pdfAsset, node.sourceAnchor?.pdfPage ?? 1);
@@ -1215,7 +1270,7 @@ export class FlowWorkspaceController {
 
       bar.querySelector('#mf-act-jump')!.addEventListener('click', () => this.callbacks.onOpenBlock(node.blockId));
 
-      bar.querySelector('#mf-act-dismiss')!.addEventListener('click', async () => {
+      bar.querySelector('#mf-act-dismiss')?.addEventListener('click', async () => {
         await this.repo.dismissNode(node.blockId);
         showMessage('已标记消化退出队列（思源原笔记与子摘录完整保留）');
         this.callbacks.onStateChanged();

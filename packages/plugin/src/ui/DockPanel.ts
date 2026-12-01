@@ -73,13 +73,15 @@ export class DockPanelController {
     if (activeNode && activeNode.lifecycle === 'active') {
       const disp = splitDisplayTitle(activeNode.title);
       const isRead = activeNode.kind === 'topic' || activeNode.kind === 'excerpt';
-      const nextAdv = isRead ? scheduleReadingAdvance(activeNode, Date.now(), this.repo.state.rules) : null;
+      const isSeq = this.repo.isSequentialBookNode(activeNode);
+      const bookProg = isSeq ? this.repo.getBookProgress(activeNode) : null;
+      const nextAdv = isRead && !isSeq ? scheduleReadingAdvance(activeNode, Date.now(), this.repo.state.rules) : null;
       const pdfAsset = activeNode.sourceAnchor?.pdfAsset ?? null;
       const expCount = this.repo.getExplanationsForNode(activeNode.blockId, activeNode.rootDocId).length;
       activeCardHtml = `
         <div class="mf-dock-section">
           <div class="mf-dock-title">
-            <span>📖 当前思源原生阅读</span>
+            <span>${isSeq && bookProg ? `📖 顺序通读 · 第 ${bookProg.currentPosition}/${bookProg.totalChapters} 节` : isSeq ? '📖 顺序通读（读完不重复）' : '📖 当前思源原生阅读'}</span>
             <select id="mf-dn-prio" class="mf-select" style="padding:1px 5px;font-size:11px;" title="修改优先级">
               ${PUSH_QUEUE_PRIORITIES.map((p) => `<option value="${p}" ${activeNode.effectivePriority === p ? 'selected' : ''}>P${p}</option>`).join('')}
             </select>
@@ -88,11 +90,13 @@ export class DockPanelController {
           ${disp.secondary ? `<div style="font-size:11px;color:var(--b3-theme-on-surface);margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(disp.secondary)}</div>` : ''}
           <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px;">
             ${
-              isRead && nextAdv
-                ? `<button id="mf-dn-adv" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;padding:5px 8px;font-size:12px;" type="button">✅ 推进并下一篇 (${formatIntervalShort(nextAdv.intervalMs)})</button>`
-                : `<button id="mf-dn-review-card" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;padding:5px 8px;font-size:12px;" type="button">⚡ 立刻复习此卡</button>`
+              isSeq
+                ? `<button id="mf-dn-adv" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;padding:5px 8px;font-size:12px;" title="标记本节读完（不再反复推送），直接解锁并打开下一节" type="button">✅ 读完本节 → 下一节</button>`
+                : isRead && nextAdv
+                  ? `<button id="mf-dn-adv" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;padding:5px 8px;font-size:12px;" type="button">✅ 推进并下一篇 (${formatIntervalShort(nextAdv.intervalMs)})</button>`
+                  : `<button id="mf-dn-review-card" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;padding:5px 8px;font-size:12px;" type="button">⚡ 立刻复习此卡</button>`
             }
-            <button id="mf-dn-skip" class="mf-btn" style="padding:5px 8px;font-size:12px;" title="今天跳过，自动把后续顺延往前补位" type="button">⏭ 跳过</button>
+            <button id="mf-dn-skip" class="mf-btn" style="padding:5px 8px;font-size:12px;" title="${isSeq ? '跳过本节，直接前往下一节' : '今天跳过，自动把后续顺延往前补位'}" type="button">⏭ 跳过</button>
           </div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:5px;">
             <button id="mf-dn-aiexp" class="mf-btn" style="flex:1;justify-content:center;padding:4px 7px;font-size:11px;" title="让 AI 详细精讲本页，划选不懂部分一键制卡" type="button">🤖 AI 精讲${expCount > 0 ? ` (${expCount})` : ''}</button>
@@ -101,7 +105,7 @@ export class DockPanelController {
           <div style="display:flex;gap:5px;flex-wrap:wrap;">
             ${pdfAsset ? `<button id="mf-dn-pdf" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">📄 原生PDF</button><button id="mf-dn-pdfanno" class="mf-btn" style="padding:3px 7px;font-size:11px;" title="一键导入思源原生 PDF 标注" type="button">📌 标注</button>` : ''}
             <button id="mf-dn-extract" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">✂ 摘录选区</button>
-            <button id="mf-dn-dismiss" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">✔ 消化</button>
+            ${isSeq ? `<button id="mf-dn-reread" class="mf-btn" style="padding:3px 7px;font-size:11px;" title="仅当这节很难，想几天后再重读整节时点击" type="button">🔁 重读</button>` : `<button id="mf-dn-dismiss" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">✔ 消化</button>`}
             <button id="mf-dn-del" class="mf-btn mf-btn--danger" style="padding:3px 7px;font-size:11px;" type="button">🗑</button>
           </div>
         </div>
@@ -264,8 +268,29 @@ export class DockPanelController {
         this.callbacks.onStateChanged();
       });
       this.container.querySelector('#mf-dn-adv')?.addEventListener('click', async () => {
+        if (this.repo.isSequentialBookNode(activeNode)) {
+          const res = await this.repo.completeSequentialChapterAndAdvanceNext(activeNode.blockId);
+          showMessage(
+            res.nextChapter
+              ? `✅ 本节已读完（不再重复推原书）→ 下一节：${splitDisplayTitle(res.nextChapter.title).primary}`
+              : '🎉 恭喜！本书所有章节已全部顺序读完！',
+          );
+          this.callbacks.onStateChanged();
+          if (res.nextChapter) {
+            this.callbacks.onOpenBlockInSiYuan(res.nextChapter.blockId);
+          } else {
+            this.callbacks.onOpenNextNatively(activeNode.blockId);
+          }
+          return;
+        }
         const updated = await this.repo.advanceReading(activeNode.blockId);
         showMessage(`已推进！下次 ${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后重逢`);
+        this.callbacks.onStateChanged();
+        this.callbacks.onOpenNextNatively(activeNode.blockId);
+      });
+      this.container.querySelector('#mf-dn-reread')?.addEventListener('click', async () => {
+        const updated = await this.repo.advanceReading(activeNode.blockId);
+        showMessage(`已安排稍后重读本节（${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后）`);
         this.callbacks.onStateChanged();
         this.callbacks.onOpenNextNatively(activeNode.blockId);
       });
@@ -279,11 +304,16 @@ export class DockPanelController {
         });
       });
       this.container.querySelector('#mf-dn-skip')?.addEventListener('click', async () => {
+        const isSeq = this.repo.isSequentialBookNode(activeNode);
         const res = await this.repo.skipNodeAndPullNext(activeNode.blockId);
         showMessage(
           res.pulledNode
-            ? `已跳过今天，并提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
-            : '已跳过今天（+1 天，可撤销）',
+            ? isSeq
+              ? `已跳过此节 → 下一节：${splitDisplayTitle(res.pulledNode.title).primary}`
+              : `已跳过今天，并提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
+            : isSeq
+              ? '已跳过此节（本书已到最后一节）'
+              : '已跳过今天（+1 天，可撤销）',
         );
         this.callbacks.onStateChanged();
         if (res.pulledNode && (res.pulledNode.kind === 'topic' || res.pulledNode.kind === 'excerpt')) {

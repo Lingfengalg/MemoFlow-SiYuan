@@ -549,7 +549,22 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     const rootId = this.getActiveRootDocId();
     const node = rootId ? this.repo.state.nodes[rootId] : null;
     if (!node || node.lifecycle !== 'active') {
-      showMessage('当前思源文档不在活跃渐进队列中', 2500);
+      showMessage('当前思源文档不在活跃队列中', 2500);
+      return;
+    }
+    if (this.repo.isSequentialBookNode(node)) {
+      const res = await this.repo.completeSequentialChapterAndAdvanceNext(node.blockId);
+      showMessage(
+        res.nextChapter
+          ? `✅ 本节已读完（不再重复推原书）→ 下一节：${splitDisplayTitle(res.nextChapter.title).primary}`
+          : '🎉 恭喜！本书所有章节已全部顺序读完！',
+      );
+      await this.refreshAllViews();
+      if (res.nextChapter) {
+        this.openBlockInSiYuan(res.nextChapter.blockId);
+      } else {
+        this.openNextQueueItemNatively(node.blockId);
+      }
       return;
     }
     const updated = await this.repo.advanceReading(node.blockId);
@@ -562,14 +577,19 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     const rootId = this.getActiveRootDocId();
     const node = rootId ? this.repo.state.nodes[rootId] : null;
     if (!node || node.lifecycle !== 'active') {
-      showMessage('当前思源文档不在活跃渐进队列中', 2500);
+      showMessage('当前思源文档不在活跃队列中', 2500);
       return;
     }
+    const isSeq = this.repo.isSequentialBookNode(node);
     const res = await this.repo.skipNodeAndPullNext(node.blockId);
     showMessage(
       res.pulledNode
-        ? `已跳过今天，提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
-        : '已跳过今天（+1 天）',
+        ? isSeq
+          ? `已跳过此节 → 下一节：${splitDisplayTitle(res.pulledNode.title).primary}`
+          : `已跳过今天，提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
+        : isSeq
+          ? '已跳过此节（本书已到最后一节）'
+          : '已跳过今天（+1 天）',
     );
     await this.refreshAllViews();
     if (res.pulledNode && (res.pulledNode.kind === 'topic' || res.pulledNode.kind === 'excerpt')) {
@@ -609,26 +629,37 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     bar.dataset.mfNativeBar = '1';
     bar.className = 'mf-native-bar';
     const isRead = node.kind === 'topic' || node.kind === 'excerpt';
-    const nextAdv = isRead ? scheduleReadingAdvance(node, Date.now(), this.repo.state.rules) : null;
+    const isSeq = this.repo.isSequentialBookNode(node);
+    const bookProg = isSeq ? this.repo.getBookProgress(node) : null;
+    const nextAdv = isRead && !isSeq ? scheduleReadingAdvance(node, Date.now(), this.repo.state.rules) : null;
     const pdfAsset = node.sourceAnchor?.pdfAsset ?? null;
 
     const expCount = this.repo.getExplanationsForNode(node.blockId, node.rootDocId).length;
     bar.innerHTML = `
-      <span class="mf-badge" style="font-size:11px;">MemoFlow 渐进阅读</span>
+      <span class="mf-badge" style="font-size:11px;" title="${isSeq ? '顺序通读模式：读完本节即结束，不再反复推送原书；只有你记下的摘录和卡片会进入 FSRS 间隔复习' : '渐进阅读模式'}">${
+        isSeq && bookProg
+          ? `📖 顺序通读 ${bookProg.currentPosition}/${bookProg.totalChapters}`
+          : isSeq
+            ? '📖 顺序通读'
+            : 'MemoFlow 渐进复习'
+      }</span>
       <select class="mf-select mf-nb-prio" style="padding:1px 5px;font-size:11px;" title="修改优先级">
         ${PUSH_QUEUE_PRIORITIES.map((p) => `<option value="${p}" ${node.effectivePriority === p ? 'selected' : ''}>P${p}</option>`).join('')}
       </select>
       ${
-        isRead && nextAdv
-          ? `<button class="mf-btn mf-btn--primary mf-nb-adv" style="padding:2px 9px;font-size:11px;" type="button">✅ 推进并跳下一篇 (${formatIntervalShort(nextAdv.intervalMs)})</button>`
-          : ''
+        isSeq
+          ? `<button class="mf-btn mf-btn--primary mf-nb-adv" style="padding:2px 9px;font-size:11px;" title="标记本节已读完（不再重复推原书），立刻解锁并跳到下一节" type="button">✅ 读完本节 → 下一节</button>
+             <button class="mf-btn mf-nb-reread" style="padding:2px 7px;font-size:11px;" title="仅当这节很难需要几天后再重读整节时点击" type="button">🔁 稍后重读</button>`
+          : isRead && nextAdv
+            ? `<button class="mf-btn mf-btn--primary mf-nb-adv" style="padding:2px 9px;font-size:11px;" type="button">✅ 推进并跳下一篇 (${formatIntervalShort(nextAdv.intervalMs)})</button>`
+            : ''
       }
-      <button class="mf-btn mf-nb-skip" style="padding:2px 8px;font-size:11px;" title="跳过今天，把后续顺延往前补位" type="button">⏭ 跳过补位</button>
+      <button class="mf-btn mf-nb-skip" style="padding:2px 8px;font-size:11px;" title="${isSeq ? '跳过这一节（例如前言/目录），直接跳到下一节' : '跳过今天，把后续顺延往前补位'}" type="button">${isSeq ? '⏭ 跳过此节' : '⏭ 跳过补位'}</button>
       ${pdfAsset ? `<button class="mf-btn mf-nb-pdf" style="padding:2px 8px;font-size:11px;" type="button">📄 思源原生开 PDF</button><button class="mf-btn mf-nb-pdfanno" style="padding:2px 8px;font-size:11px;" title="一键同步思源原生 PDF 中的高亮与矩形标注入队或转卡" type="button">📌 PDF标注</button>` : ''}
       <button class="mf-btn mf-nb-aiexp" style="padding:2px 8px;font-size:11px;" title="让 AI 对本页做最详细的讲解，并可划选不懂部分一键制卡 (Alt+Shift+G)" type="button">🤖 AI 精讲${expCount > 0 ? ` (${expCount})` : ''}</button>
       <button class="mf-btn mf-nb-selcard" style="padding:2px 8px;font-size:11px;" title="把当前思源文档或 AI 精讲中划选的不懂部分直接存成闪卡 (Alt+Shift+C)" type="button">⚡ 选区转卡</button>
       <button class="mf-btn mf-nb-extract" style="padding:2px 8px;font-size:11px;" type="button">✂ 摘录选区</button>
-      <button class="mf-btn mf-nb-dismiss" style="padding:2px 8px;font-size:11px;" type="button">✔ 消化</button>
+      ${!isSeq ? `<button class="mf-btn mf-nb-dismiss" style="padding:2px 8px;font-size:11px;" type="button">✔ 消化</button>` : ''}
       <button class="mf-btn mf-btn--danger mf-nb-del" style="padding:2px 8px;font-size:11px;" type="button">🗑 删除</button>
     `;
 
@@ -648,8 +679,29 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       await this.refreshAllViews();
     });
     bar.querySelector('.mf-nb-adv')?.addEventListener('click', async () => {
+      if (isSeq) {
+        const res = await this.repo.completeSequentialChapterAndAdvanceNext(node.blockId);
+        showMessage(
+          res.nextChapter
+            ? `✅ 本节已读完（不再重复推送）→ 下一节：${splitDisplayTitle(res.nextChapter.title).primary}`
+            : '🎉 恭喜！本书所有章节已全部顺序读完！',
+        );
+        await this.refreshAllViews();
+        if (res.nextChapter) {
+          this.openBlockInSiYuan(res.nextChapter.blockId);
+        } else {
+          this.openNextQueueItemNatively(node.blockId);
+        }
+        return;
+      }
       const updated = await this.repo.advanceReading(node.blockId);
       showMessage(`已推进！下次 ${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后重逢`);
+      await this.refreshAllViews();
+      this.openNextQueueItemNatively(node.blockId);
+    });
+    bar.querySelector('.mf-nb-reread')?.addEventListener('click', async () => {
+      const updated = await this.repo.advanceReading(node.blockId);
+      showMessage(`已安排稍后重读本节（${formatIntervalShort((updated.dueAt ?? Date.now()) - Date.now())} 后）`);
       await this.refreshAllViews();
       this.openNextQueueItemNatively(node.blockId);
     });
@@ -657,8 +709,12 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       const res = await this.repo.skipNodeAndPullNext(node.blockId);
       showMessage(
         res.pulledNode
-          ? `已跳过今天，提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
-          : '已跳过今天（+1 天）',
+          ? isSeq
+            ? `已跳过此节 → 下一节：${splitDisplayTitle(res.pulledNode.title).primary}`
+            : `已跳过今天，提前补位：${splitDisplayTitle(res.pulledNode.title).primary}`
+          : isSeq
+            ? '已跳过此节（本书已到最后一节）'
+            : '已跳过今天（+1 天）',
       );
       await this.refreshAllViews();
       if (res.pulledNode && (res.pulledNode.kind === 'topic' || res.pulledNode.kind === 'excerpt')) {
@@ -676,7 +732,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     bar.querySelector('.mf-nb-aiexp')!.addEventListener('click', () => this.openAiExplainForBlock(node.blockId, false));
     bar.querySelector('.mf-nb-selcard')!.addEventListener('click', () => this.handleSelectionToCard(node.blockId));
     bar.querySelector('.mf-nb-extract')!.addEventListener('click', () => void this.handleExtractActiveSelection());
-    bar.querySelector('.mf-nb-dismiss')!.addEventListener('click', async () => {
+    bar.querySelector('.mf-nb-dismiss')?.addEventListener('click', async () => {
       await this.repo.dismissNode(node.blockId);
       showMessage('已标记消化退出队列');
       await this.refreshAllViews();

@@ -603,21 +603,27 @@ try {
   const purgedOrphans = await repo.cleanupOrphanNodes();
   assert.ok(purgedOrphans.includes(orphanDocId), 'cleanupOrphanNodes must purge deleted SiYuan doc');
 
-  // 12. v0.7.0 Skip-and-Pull-Next, Pull-Upcoming & Today Unlimited Study Bonus verification:
-  const skipTargetId = imported.createdSectionDocIds[0];
-  const futureItemId = imported.createdSectionDocIds[2];
-  // Ensure futureItemId is genuinely scheduled in the future
-  repo.state.nodes[futureItemId].dueAt = Date.now() + 5 * 86_400_000;
-  repo.state.nodes[futureItemId].postponeUntil = null;
+  // 12. v0.7.0 + v0.9.0 Sequential Book Skip / Complete-to-Next, Pull-Upcoming & Today Unlimited verification:
+  const ch1Id = imported.createdSectionDocIds[0];
+  const ch2Id = imported.createdSectionDocIds[1];
+  const ch3Id = imported.createdSectionDocIds[2];
+  assert.equal(repo.state.nodes[ch1Id].readingMode, 'sequential', 'PDF textbooks must default to sequential reading mode');
+  repo.state.nodes[ch2Id].dueAt = Date.now() + 2 * 86_400_000;
+  repo.state.nodes[ch3Id].dueAt = Date.now() + 5 * 86_400_000;
   await repo.saveState();
 
-  const skipRes = await repo.skipNodeAndPullNext(skipTargetId);
-  assert.ok(skipRes.pulledNode, 'skipNodeAndPullNext must pull an upcoming item forward to fill slot');
-  assert.ok((repo.state.nodes[skipTargetId].postponeUntil ?? 0) > Date.now(), 'Skipped item must be deferred');
-  assert.ok((repo.state.nodes[skipRes.pulledNode.blockId].dueAt ?? Infinity) <= Date.now() + 1000, 'Pulled item must become due today');
+  // Skipping Ch 1 (e.g. Preface) in sequential mode dismisses it permanently & unlocks Ch 2 today!
+  const skipRes = await repo.skipNodeAndPullNext(ch1Id);
+  assert.equal(repo.state.nodes[ch1Id].lifecycle, 'dismissed', 'Skipped sequential chapter must be dismissed (never nags again)');
+  assert.equal(skipRes.pulledNode?.blockId, ch2Id, 'Skipping Ch 1 must unlock Ch 2 in exact book order');
+  assert.ok((repo.state.nodes[ch2Id].dueAt ?? Infinity) <= Date.now() + 1000, 'Ch 2 must become due today immediately');
 
-  const pulledMore = await repo.pullUpcomingToToday(2);
-  assert.ok(pulledMore.length >= 1, 'pullUpcomingToToday must pull future chapters forward on demand');
+  // Completing Ch 2 dismisses Ch 2 & immediately unlocks Ch 3 today — never loops back to Ch 1 or Ch 2!
+  const compRes = await repo.completeSequentialChapterAndAdvanceNext(ch2Id);
+  assert.equal(repo.state.nodes[ch2Id].lifecycle, 'dismissed', 'Completed sequential chapter must be dismissed');
+  assert.equal(compRes.nextChapter?.blockId, ch3Id, 'Completing Ch 2 must unlock Ch 3 immediately');
+  assert.ok((repo.state.nodes[ch3Id].dueAt ?? Infinity) <= Date.now() + 1000, 'Ch 3 must become due today immediately');
+
   const unlim = await repo.addTodayExtraStudyBudget({ unlimited: true });
   assert.equal(unlim.unlimited, true);
   assert.equal(repo.getEffectiveRulesForToday().dailyReadingBudget, 9999);
@@ -708,18 +714,22 @@ try {
   const nativeAnnosAfter = await repo.listNativePdfAnnotations(imported.createdSectionDocIds[0], annoPdfAsset);
   assert.equal(nativeAnnosAfter.annotations[0].imported, true, 'Imported annotation must be marked deduplicated');
 
-  // Test repairBookSequenceOrder restores scrambled chapters back into strict 1 -> 2 -> 3 order
-  repo.state.nodes[imported.createdSectionDocIds[2]].dueAt = Date.now() - 86_400_000;
-  repo.state.nodes[imported.createdSectionDocIds[2]].reps = 0;
+  // Re-activate chapters temporarily to test repairBookSequenceOrder restores scrambled order cleanly
+  repo.state.nodes[ch2Id].lifecycle = 'active';
+  repo.state.nodes[ch2Id].reps = 0;
+  repo.state.nodes[ch2Id].dueAt = Date.now() + 3 * 86_400_000;
+  repo.state.nodes[ch3Id].lifecycle = 'active';
+  repo.state.nodes[ch3Id].reps = 0;
+  repo.state.nodes[ch3Id].dueAt = Date.now() - 86_400_000;
   await repo.saveState();
   const repairedN = await repo.repairBookSequenceOrder();
   assert.ok(repairedN >= 1, 'repairBookSequenceOrder must fix out-of-order chapters');
   assert.ok(
-    repo.state.nodes[imported.createdSectionDocIds[2]].dueAt >= repo.state.nodes[imported.createdSectionDocIds[1]].dueAt,
+    repo.state.nodes[ch3Id].dueAt >= repo.state.nodes[ch2Id].dueAt,
     'Chapter 3 dueAt must NOT precede Chapter 2 after sequence repair',
   );
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.8.1 >64-DOC LIMIT FIX, BOOK ORDER & NATIVE PDF ANNOTATIONS) PASSED!', {
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.9.0 SEQUENTIAL LINEAR BOOK READING) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,

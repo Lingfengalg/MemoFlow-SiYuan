@@ -69,6 +69,7 @@ export async function openPdfAutoImportModal(options: {
       </div>
 
       <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:13px;">
+        <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-seq" type="checkbox" checked /> <strong>📖 教材顺序通读模式（从前往后读完即过，不重复推原书，仅反复复习摘录与闪卡）</strong></label>
         <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-split" type="checkbox" checked /> <strong>物理切分每章为独立小 PDF（大书秒开、同步快）</strong></label>
         <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-keepfull" type="checkbox" /> 同时上传完整大 PDF 原文件（取消可省几百 MB 重复体积）</label>
         <label style="display:flex;align-items:center;gap:5px;"><input id="mf-pdf-summary" type="checkbox" checked /> 自动提取每章首页文本摘要</label>
@@ -100,6 +101,7 @@ export async function openPdfAutoImportModal(options: {
   const pEndInput = root.querySelector('#mf-pdf-pend') as HTMLInputElement;
   const staggerInput = root.querySelector('#mf-pdf-stagger') as HTMLInputElement;
   const chunkInput = root.querySelector('#mf-pdf-chunk') as HTMLInputElement;
+  const seqChk = root.querySelector('#mf-pdf-seq') as HTMLInputElement;
   const splitChk = root.querySelector('#mf-pdf-split') as HTMLInputElement;
   const keepFullChk = root.querySelector('#mf-pdf-keepfull') as HTMLInputElement;
   const summaryChk = root.querySelector('#mf-pdf-summary') as HTMLInputElement;
@@ -258,6 +260,7 @@ export async function openPdfAutoImportModal(options: {
         selectedSectionIndices: checkedIndices,
         createDive: diveChk.checked,
         watchBook: watchChk.checked,
+        sequentialMode: seqChk.checked,
         onProgress: (done, total, t) => {
           statusEl.textContent = `正在生成思源小节 (${done}/${total})：${t}`;
         },

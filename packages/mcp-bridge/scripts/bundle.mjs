@@ -31,7 +31,7 @@ writeFileSync(
       name: 'memoflow-siyuan',
       displayName: 'MemoFlow 思源免截图伴读',
       description: 'Connect Antigravity to SiYuan Note for zero-screenshot PDF/formula AI companion reading, knowledge search, and idempotent FSRS-6 draft flashcards.',
-      version: '0.8.2',
+      version: '0.9.0',
       logo: 'assets/logo.svg',
       repository: 'https://github.com/Lingfengalg/MemoFlow-SiYuan',
       suggestedPrompts: [

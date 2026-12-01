@@ -61,6 +61,7 @@ import {
   type PostponeChange,
   type PushQueuePriority,
   type ReadingAnchorPayload,
+  type ReadingMode,
   type RetentionAnalyticsReport,
   type ReviewLogEntry,
   type ReviewSessionMode,
@@ -515,6 +516,101 @@ export class MemoFlowRepository {
     return node;
   }
 
+  public isSequentialBookNode(node: IrNodeRecord | null | undefined): boolean {
+    return Boolean(node && node.kind === 'topic' && node.readingMode === 'sequential');
+  }
+
+  public getBookProgress(node: IrNodeRecord): {
+    totalChapters: number;
+    completedCount: number;
+    currentPosition: number;
+    nextChapter: IrNodeRecord | null;
+  } | null {
+    if (!node.parentBlockId) return null;
+    const siblings = Object.values(this.state.nodes)
+      .filter((n) => n.parentBlockId === node.parentBlockId && (n.kind === 'topic' || n.readingMode === 'sequential'))
+      .sort((a, b) => {
+        const sa = resolveNodeSequenceOrder(a) ?? Number.MAX_SAFE_INTEGER;
+        const sb = resolveNodeSequenceOrder(b) ?? Number.MAX_SAFE_INTEGER;
+        return sa - sb || a.blockId.localeCompare(b.blockId);
+      });
+    if (siblings.length < 2) return null;
+    const completedCount = siblings.filter((s) => s.lifecycle === 'dismissed').length;
+    const curIdx = siblings.findIndex((s) => s.blockId === node.blockId);
+    const curSeq = resolveNodeSequenceOrder(node) ?? (curIdx >= 0 ? curIdx + 1 : 0);
+    const nextChapter =
+      siblings.find(
+        (s) =>
+          s.blockId !== node.blockId &&
+          s.lifecycle === 'active' &&
+          (resolveNodeSequenceOrder(s) ?? Number.MAX_SAFE_INTEGER) > curSeq,
+      ) ??
+      siblings.find((s) => s.blockId !== node.blockId && s.lifecycle === 'active') ??
+      null;
+    return {
+      totalChapters: siblings.length,
+      completedCount,
+      currentPosition: curIdx >= 0 ? curIdx + 1 : curSeq,
+      nextChapter,
+    };
+  }
+
+  /**
+   * Completes a sequential textbook chapter (marks it dismissed so the raw book chapter
+   * NEVER cycles back to nag you; only your extracted notes, PDF annotations & flashcards repeat!)
+   * AND immediately unlocks the very next unread chapter of the same book into today's queue!
+   */
+  public async completeSequentialChapterAndAdvanceNext(
+    blockId: string,
+    options: { scrollRatio?: number; nowMs?: number } = {},
+  ): Promise<{ completedNode: IrNodeRecord; nextChapter: IrNodeRecord | null }> {
+    await this.load();
+    const nowMs = options.nowMs ?? Date.now();
+    const node = this.state.nodes[blockId];
+    if (!node) throw new Error(`节点 ${blockId} 不存在`);
+
+    const progressBefore = this.getBookProgress(node);
+    node.lifecycle = 'dismissed';
+    node.reps += 1;
+    node.lastHandledAt = nowMs;
+    node.postponeUntil = null;
+    if (options.scrollRatio !== undefined) node.readingScrollRatio = options.scrollRatio;
+
+    const nextChapter = progressBefore?.nextChapter ?? null;
+    if (nextChapter) {
+      nextChapter.lifecycle = 'active';
+      nextChapter.dueAt = nowMs;
+      nextChapter.postponeUntil = null;
+      await this.syncBlockAttrs(nextChapter);
+      // Ensure reading through multiple textbook chapters in one sitting never hits a daily cap wall
+      await this.addTodayExtraStudyBudget({ extraReading: 1, nowMs });
+    }
+
+    this.recordActivity('advance_reading', node.blockId, undefined, nowMs);
+    await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
+    return { completedNode: node, nextChapter };
+  }
+
+  public async setBookReadingMode(blockIdOrParentId: string, mode: ReadingMode): Promise<number> {
+    await this.load();
+    const node = this.state.nodes[blockIdOrParentId];
+    const targetParent = node?.parentBlockId ?? blockIdOrParentId;
+    let updated = 0;
+    const targets = Object.values(this.state.nodes).filter(
+      (n) =>
+        (n.parentBlockId === targetParent && n.kind === 'topic') ||
+        n.blockId === blockIdOrParentId,
+    );
+    for (const t of targets) {
+      if (t.kind === 'topic') {
+        t.readingMode = mode;
+        updated += 1;
+      }
+    }
+    if (updated > 0) await this.saveState();
+    return updated;
+  }
+
   public async advanceReading(blockId: string, scrollRatio?: number, nowMs = Date.now()): Promise<IrNodeRecord> {
     await this.load();
     const node = this.state.nodes[blockId];
@@ -608,6 +704,24 @@ export class MemoFlowRepository {
     const node = this.state.nodes[blockId];
     if (!node) throw new Error(`节点 ${blockId} 不存在`);
 
+    // Sequential textbook chapter skip (e.g. skipping Preface / TOC):
+    // Dismiss this chapter permanently so it doesn't come back tomorrow AND immediately unlock the NEXT chapter!
+    if (this.isSequentialBookNode(node)) {
+      const progressBefore = this.getBookProgress(node);
+      node.lifecycle = 'dismissed';
+      node.postponeUntil = null;
+      node.lastHandledAt = nowMs;
+      const nextChapter = progressBefore?.nextChapter ?? null;
+      if (nextChapter) {
+        nextChapter.lifecycle = 'active';
+        nextChapter.dueAt = nowMs;
+        nextChapter.postponeUntil = null;
+        await this.syncBlockAttrs(nextChapter);
+      }
+      await Promise.all([this.saveState(), this.syncBlockAttrs(node)]);
+      return { skippedTitle: node.title, pulledNode: nextChapter };
+    }
+
     const delayDays = Math.max(1, Math.min(14, options.delayDays ?? 1));
     const snoozed = scheduleReadingSnooze(delayDays, nowMs);
     const undoRecords: Array<{ blockId: string; previousPostponeUntil: number | null }> = [
@@ -615,7 +729,7 @@ export class MemoFlowRepository {
     ];
     node.postponeUntil = snoozed.postponeUntil;
 
-    // Find the earliest upcoming/postponed active item (preferring same stream & current scope) and pull it forward!
+    // Find the earliest upcoming/postponed active item (preferring unread & same book/stream) and pull it forward!
     const inactiveSet = new Set(this.state.inactiveRootIds);
     const allNodes = Object.values(this.state.nodes);
     const allDives = Object.values(this.state.dives);
@@ -634,11 +748,14 @@ export class MemoFlowRepository {
       n.pathNodeIds.some((id) => scopeSet!.has(id));
 
     const wantReading = node.kind === 'topic' || node.kind === 'excerpt';
+    const curSeq = resolveNodeSequenceOrder(node);
     const upcomingCandidates = allNodes
       .filter((n) => {
         if (n.blockId === blockId || n.lifecycle !== 'active') return false;
         if (n.pathNodeIds.some((id) => inactiveSet.has(id))) return false;
         if (!matchesScope(n)) return false;
+        // Never immediately re-pull an item that the user JUST handled within the last 6 hours!
+        if (n.lastHandledAt && nowMs - n.lastHandledAt < 6 * 3_600_000) return false;
         const effDue =
           n.dueAt === null ? null : n.postponeUntil === null ? n.dueAt : Math.max(n.dueAt, n.postponeUntil);
         return effDue !== null && effDue > nowMs;
@@ -647,15 +764,24 @@ export class MemoFlowRepository {
         const aSameStream = (a.kind === 'topic' || a.kind === 'excerpt') === wantReading ? 0 : 1;
         const bSameStream = (b.kind === 'topic' || b.kind === 'excerpt') === wantReading ? 0 : 1;
         if (aSameStream !== bSameStream) return aSameStream - bSameStream;
-        // When skipping inside a sequential book, ALWAYS pull the next chapter of the SAME book first!
+        // Prefer UNREAD items (reps === 0) before already-read items so skipping never loops back!
+        const aUnread = a.reps === 0 ? 0 : 1;
+        const bUnread = b.reps === 0 ? 0 : 1;
+        if (aUnread !== bUnread) return aUnread - bUnread;
+        // When skipping inside a sequential book, ALWAYS pull the next chapter AFTER currentSeq!
         if (node.parentBlockId) {
           const aSameBook = a.parentBlockId === node.parentBlockId ? 0 : 1;
           const bSameBook = b.parentBlockId === node.parentBlockId ? 0 : 1;
           if (aSameBook !== bSameBook) return aSameBook - bSameBook;
           if (aSameBook === 0) {
-            const aSeq = resolveNodeSequenceOrder(a);
-            const bSeq = resolveNodeSequenceOrder(b);
-            if (aSeq !== null && bSeq !== null && aSeq !== bSeq) return aSeq - bSeq;
+            const aSeq = resolveNodeSequenceOrder(a) ?? Number.MAX_SAFE_INTEGER;
+            const bSeq = resolveNodeSequenceOrder(b) ?? Number.MAX_SAFE_INTEGER;
+            if (curSeq !== null) {
+              const aAfter = aSeq > curSeq ? 0 : 1;
+              const bAfter = bSeq > curSeq ? 0 : 1;
+              if (aAfter !== bAfter) return aAfter - bAfter;
+            }
+            if (aSeq !== bSeq) return aSeq - bSeq;
           }
         }
         const aPostponed = a.postponeUntil && a.postponeUntil > nowMs ? 0 : 1;
@@ -688,6 +814,8 @@ export class MemoFlowRepository {
   /**
    * Pulls the next N earliest upcoming/staggered/postponed items forward to TODAY
    * and lifts today's daily budget accordingly so users can study more whenever they feel energized!
+   * Strictly prioritizes UNREAD chapters (`reps === 0`) in sequential order so pulling ahead NEVER
+   * loops back to already-finished chapters!
    */
   public async pullUpcomingToToday(
     count: number,
@@ -726,6 +854,10 @@ export class MemoFlowRepository {
         return effDue !== null && effDue > nowMs;
       })
       .sort((a, b) => {
+        // CRITICAL: Never pull back chapters you JUST read ahead of unread upcoming chapters!
+        const aUnread = a.reps === 0 ? 0 : 1;
+        const bUnread = b.reps === 0 ? 0 : 1;
+        if (aUnread !== bUnread) return aUnread - bUnread;
         if (a.parentBlockId && a.parentBlockId === b.parentBlockId) {
           const aSeq = resolveNodeSequenceOrder(a);
           const bSeq = resolveNodeSequenceOrder(b);
@@ -1007,13 +1139,15 @@ export class MemoFlowRepository {
         explicitPriority: ch.priority,
         effectivePriority: ch.priority,
         createdAt: nowMs,
-        dueAt: ch.dueAt,
+        dueAt: i === 0 ? nowMs : Math.max(ch.dueAt, nowMs + i * 86_400_000) + i * 1000,
         postponeUntil: null,
         intervalMs: this.state.rules.readingInitialIntervalMs,
         reps: 0,
         lapses: 0,
         lastHandledAt: null,
         readingScrollRatio: 0,
+        sequenceOrder: i + 1,
+        readingMode: 'sequential',
         frontMd: ch.markdown.slice(0, 4000),
         sourceAnchor: { notebookId: input.notebookId, docId: secDocId, blockId: secDocId },
       };
@@ -1530,6 +1664,10 @@ export class MemoFlowRepository {
           node.kind = 'topic';
           changed = true;
         }
+        if (node.kind === 'topic' && !node.readingMode) {
+          node.readingMode = 'sequential';
+          changed = true;
+        }
         if (!node.sourceAnchor?.pdfAsset) {
           const live = await this.getLiveBlockContent(node.blockId).catch(() => null);
           if (live?.pdfAsset) {
@@ -1545,8 +1683,13 @@ export class MemoFlowRepository {
           matchingDive.sourceIds.push(node.blockId);
           changed = true;
         }
-        // Only normalize unread chapters so already-studied chapters keep their real reading interval
-        if (node.reps === 0) {
+        // For sequential textbooks, chapters ALREADY read (reps > 0) should be marked completed (dismissed)
+        // so they never nag you to re-read Preface/Chapter 1! Only your excerpts & cards repeat!
+        if (node.readingMode === 'sequential' && node.reps > 0) {
+          node.lifecycle = 'dismissed';
+          node.postponeUntil = null;
+          changed = true;
+        } else if (node.reps === 0) {
           const expectedMinDue = baseDue + unreadOffset * dayMs + unreadOffset * 1000;
           unreadOffset += 1;
           const curDue = node.dueAt ?? nowMs;
@@ -2464,6 +2607,8 @@ export class MemoFlowRepository {
     selectedSectionIndices?: number[];
     createDive?: boolean;
     watchBook?: boolean;
+    /** Default true: read book linearly front-to-back (finish chapter -> unlock next, repeat only notes & cards!) */
+    sequentialMode?: boolean;
     nowMs?: number;
     onProgress?: (done: number, total: number, title: string) => void;
   }): Promise<{
@@ -2541,7 +2686,10 @@ export class MemoFlowRepository {
         explicitPriority: s.priority,
         effectivePriority: s.priority,
         createdAt: nowMs,
-        dueAt: s.dueAt + i * 1000,
+        dueAt:
+          input.sequentialMode === false
+            ? s.dueAt + i * 1000
+            : (i === 0 ? nowMs : Math.max(s.dueAt, nowMs + i * 86_400_000)) + i * 1000,
         postponeUntil: null,
         intervalMs: this.state.rules.readingInitialIntervalMs,
         reps: 0,
@@ -2549,6 +2697,7 @@ export class MemoFlowRepository {
         lastHandledAt: null,
         readingScrollRatio: 0,
         sequenceOrder: i + 1,
+        readingMode: input.sequentialMode === false ? 'incremental' : 'sequential',
         frontMd: s.leadSummary || undefined,
         sourceAnchor: {
           notebookId: input.notebookId,
