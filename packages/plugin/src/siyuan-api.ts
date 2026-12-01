@@ -1,3 +1,5 @@
+import type { NativePdfAnnotation } from '@memoflow-siyuan/core';
+
 export interface SiYuanNotebook {
   id: string;
   name: string;
@@ -201,16 +203,81 @@ export class SiYuanKernelClient implements SiYuanApiTransport {
   public async findExistingBlockIds(blockIds: string[]): Promise<Set<string>> {
     const existing = new Set<string>();
     const unique = [...new Set(blockIds.filter(Boolean))];
-    const chunkSize = 80;
+    // CRITICAL: SiYuan /api/query/sql silently appends LIMIT 64 if no LIMIT is specified!
+    // Always keep chunkSize <= 48 AND specify an explicit LIMIT so >64-chapter books are NEVER truncated!
+    const chunkSize = 48;
     for (let i = 0; i < unique.length; i += chunkSize) {
       const slice = unique.slice(i, i + chunkSize);
       const inClause = slice.map((id) => `'${id.replace(/'/g, "''")}'`).join(',');
-      const rows = await this.querySql(`SELECT id FROM blocks WHERE id IN (${inClause})`).catch(() => []);
+      const rows = await this.querySql(
+        `SELECT id FROM blocks WHERE id IN (${inClause}) LIMIT ${slice.length + 10}`,
+      ).catch(() => []);
       for (const r of rows) {
         if (r?.id) existing.add(r.id);
       }
     }
     return existing;
+  }
+
+  /**
+   * Reads native SiYuan PDF annotations stored in `/data/assets/<file>.pdf.sya`
+   * via SiYuan's official `/api/asset/getFileAnnotation` endpoint.
+   */
+  public async getFileAnnotations(pdfAssetPath: string): Promise<NativePdfAnnotation[]> {
+    const cleanPdf = pdfAssetPath.replace(/^\/+/, '');
+    if (!cleanPdf) return [];
+    const syaPath = cleanPdf.endsWith('.sya') ? cleanPdf : `${cleanPdf}.sya`;
+    try {
+      const resp = await fetch(`${this.baseUrl}/api/asset/getFileAnnotation`, {
+        method: 'POST',
+        headers: this.headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ path: syaPath }),
+      });
+      if (!resp.ok) return [];
+      const json = (await resp.json()) as { code: number; data?: { data?: string } | null };
+      if (json.code !== 0 || !json.data?.data) return [];
+      const rawMap = JSON.parse(json.data.data) as Record<
+        string,
+        {
+          color?: string;
+          content?: string;
+          type?: string;
+          mode?: string;
+          pages?: Array<{ index?: number; positions?: Array<number[]> }>;
+        }
+      >;
+      if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return [];
+
+      const out: NativePdfAnnotation[] = [];
+      for (const [id, entry] of Object.entries(rawMap)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const firstPage = Array.isArray(entry.pages) ? entry.pages[0] : undefined;
+        const page = typeof firstPage?.index === 'number' ? firstPage.index + 1 : 1;
+        const pos = Array.isArray(firstPage?.positions) ? firstPage!.positions![0] : undefined;
+        const rect: [number, number, number, number] | null =
+          Array.isArray(pos) && pos.length >= 4
+            ? [Number(pos[0]) || 0, Number(pos[1]) || 0, Number(pos[2]) || 0, Number(pos[3]) || 0]
+            : null;
+        const isRect =
+          entry.mode === 'rect' ||
+          entry.type === 'rect' ||
+          entry.type === 'border' ||
+          (Array.isArray(firstPage?.positions) && firstPage!.positions!.length === 1 && !(entry.content || '').trim());
+        out.push({
+          id,
+          pdfAsset: cleanPdf,
+          page,
+          content: (entry.content || '').trim(),
+          color: entry.color || 'var(--b3-pdf-background1)',
+          isRect,
+          rect,
+        });
+      }
+      out.sort((a, b) => a.page - b.page || a.id.localeCompare(b.id));
+      return out;
+    } catch {
+      return [];
+    }
   }
 
   public async listPdfAssets(): Promise<string[]> {

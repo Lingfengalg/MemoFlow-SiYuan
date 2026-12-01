@@ -24,6 +24,7 @@ import { openExternalImportModal } from './ExternalImportModal.js';
 import { mountInlinePdfStage, type InlinePdfStageHandle } from './InlinePdfStage.js';
 import { openKeyboardHelpModal } from './KeyboardHelpModal.js';
 import { renderKnowledgeTreePanel } from './KnowledgeTreePanel.js';
+import { openPdfAnnotationsModal } from './PdfAnnotationsModal.js';
 import { openPdfAutoImportModal } from './PdfAutoImportModal.js';
 import {
   createInitialScheduleBoardState,
@@ -649,8 +650,9 @@ export class FlowWorkspaceController {
       </div>
       <div class="mf-queue-rail-list" id="mf-rail-list"></div>
       <div class="mf-queue-rail-foot">
-        <button id="mf-rail-pull3" class="mf-btn" style="flex:1;justify-content:center;padding:4px 6px;font-size:11px;" title="想多读点儿？提前拉取后续 3 项到今天" type="button">⏩ 提前多读 +3</button>
-        <button id="mf-rail-unlim" class="mf-btn ${this.repo.state.todayExtraStudy?.unlimited ? 'mf-btn--primary' : ''}" style="padding:4px 7px;font-size:11px;" title="打破每日数量限制，今天不限量畅学" type="button">🔥 不限量</button>
+        <button id="mf-rail-pull3" class="mf-btn" style="flex:1;justify-content:center;padding:4px 6px;font-size:11px;" title="按章节顺序提前拉取后续 3 项到今天" type="button">⏩ 多读 +3</button>
+        <button id="mf-rail-unlim" class="mf-btn ${this.repo.state.todayExtraStudy?.unlimited ? 'mf-btn--primary' : ''}" style="padding:4px 6px;font-size:11px;" title="打破每日数量限制，今天不限量畅学" type="button">🔥 不限量</button>
+        <button id="mf-rail-fix-order" class="mf-btn" style="padding:4px 6px;font-size:11px;" title="强制按教材 01→02→03 章节顺序校准排程" type="button">🔢 校序</button>
       </div>
     `;
     rail.querySelector('#mf-rail-all')!.addEventListener('click', () => {
@@ -675,6 +677,13 @@ export class FlowWorkspaceController {
       const next = !this.repo.state.todayExtraStudy?.unlimited;
       await this.repo.addTodayExtraStudyBudget({ unlimited: next });
       showMessage(next ? '已开启「今日不限量畅学」（明天自动恢复）' : '已恢复今日日常预算');
+      this.callbacks.onStateChanged();
+      await this.render();
+    });
+    rail.querySelector('#mf-rail-fix-order')!.addEventListener('click', async () => {
+      const fixed = await this.repo.repairBookSequenceOrder();
+      this.selectedBlockId = null;
+      showMessage(fixed > 0 ? `已按教材章节顺序校准 ${fixed} 个小节的排程！` : '当前所有教材章节顺序已完全正确');
       this.callbacks.onStateChanged();
       await this.render();
     });
@@ -1093,7 +1102,7 @@ export class FlowWorkspaceController {
         })()}</button>
         <button class="mf-btn" id="mf-act-ai" type="button">同步伴读锚点</button>
         <button class="mf-btn" id="mf-act-jump" type="button">在思源原生阅读</button>
-        ${live.pdfAsset && this.callbacks.onOpenPdf ? `<button class="mf-btn" id="mf-act-native-pdf" type="button">📄 思源原生开 PDF</button>` : ''}
+        ${live.pdfAsset && this.callbacks.onOpenPdf ? `<button class="mf-btn" id="mf-act-native-pdf" type="button">📄 思源原生开 PDF</button><button class="mf-btn" id="mf-act-pdf-annos" title="一键同步思源原生 PDF 高亮/矩形标注入队或转卡" type="button">📌 同步原生PDF标注</button>` : ''}
         <button class="mf-btn" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>
         <button class="mf-btn" id="mf-act-sleep" type="button">休眠此文档分支</button>
         <button class="mf-btn mf-btn--danger" id="mf-act-delete" type="button">🗑 删除</button>
@@ -1109,6 +1118,18 @@ export class FlowWorkspaceController {
       bar.querySelector('#mf-act-skip')!.addEventListener('click', () => void this.handleSkipNode(node.blockId));
       bar.querySelector('#mf-act-native-pdf')?.addEventListener('click', () => {
         if (live.pdfAsset) this.callbacks.onOpenPdf?.(live.pdfAsset, node.sourceAnchor?.pdfPage ?? 1);
+      });
+      bar.querySelector('#mf-act-pdf-annos')?.addEventListener('click', () => {
+        openPdfAnnotationsModal({
+          repo: this.repo,
+          sourceBlockId: node.blockId,
+          pdfAsset: live.pdfAsset,
+          onOpenPdf: (path, page) => this.callbacks.onOpenPdf?.(path, page),
+          onMutated: () => {
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
       });
 
       (bar.querySelector('#mf-act-snooze') as HTMLSelectElement).addEventListener('change', async (e) => {

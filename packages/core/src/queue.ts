@@ -87,6 +87,22 @@ export function getEffectiveDueAt(node: Pick<IrNodeRecord, 'dueAt' | 'postponeUn
   return Math.max(node.dueAt, node.postponeUntil);
 }
 
+/**
+ * Resolves a node's 1-based chapter/section order inside a sequential book
+ * (explicit sequenceOrder first, falling back to leading "01_" / "12_" title prefixes).
+ */
+export function resolveNodeSequenceOrder(node: Pick<IrNodeRecord, 'sequenceOrder' | 'title'>): number | null {
+  if (typeof node.sequenceOrder === 'number' && Number.isFinite(node.sequenceOrder)) {
+    return node.sequenceOrder;
+  }
+  const m = node.title.match(/(?:^|·\s*)(\d{1,4})_/);
+  if (m?.[1]) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
 function matchesDiveScope(node: IrNodeRecord, diveSourceIds: ReadonlySet<string>): boolean {
   if (diveSourceIds.has(node.blockId)) return true;
   if (diveSourceIds.has(node.rootDocId)) return true;
@@ -187,6 +203,8 @@ export function composeUnifiedFlowQueue(input: ComposeUnifiedQueueInput): Compos
       intervalMs: node.intervalMs,
       priority: boostedPriority,
       pathNodeIds: node.pathNodeIds,
+      bookGroupId: node.parentBlockId ?? null,
+      sequenceOrder: resolveNodeSequenceOrder(node),
       node,
       stream,
       isShortTerm: shortTerm,

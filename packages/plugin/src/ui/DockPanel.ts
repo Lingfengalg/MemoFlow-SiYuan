@@ -21,6 +21,7 @@ export interface DockPanelCallbacks {
   onExtractSelection: () => Promise<void>;
   onSelectionToCard: () => void;
   onOpenAiExplain: (blockId?: string | null) => void;
+  onOpenPdfAnnotations: (blockId: string, pdfAsset?: string | null) => void;
   onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'exams' | 'drafts' | 'dives' | 'automation' }) => void;
   onOpenPdfAutoImport: () => void;
   onOpenExternalImport: () => void;
@@ -98,7 +99,7 @@ export class DockPanelController {
             <button id="mf-dn-selcard" class="mf-btn" style="flex:1;justify-content:center;padding:4px 7px;font-size:11px;" title="把当前在思源里划选的不懂部分直接存为闪卡" type="button">⚡ 选区转卡</button>
           </div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;">
-            ${pdfAsset ? `<button id="mf-dn-pdf" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">📄 原生PDF</button>` : ''}
+            ${pdfAsset ? `<button id="mf-dn-pdf" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">📄 原生PDF</button><button id="mf-dn-pdfanno" class="mf-btn" style="padding:3px 7px;font-size:11px;" title="一键导入思源原生 PDF 标注" type="button">📌 标注</button>` : ''}
             <button id="mf-dn-extract" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">✂ 摘录选区</button>
             <button id="mf-dn-dismiss" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">✔ 消化</button>
             <button id="mf-dn-del" class="mf-btn mf-btn--danger" style="padding:3px 7px;font-size:11px;" type="button">🗑</button>
@@ -186,8 +187,9 @@ export class DockPanelController {
           </div>
 
           <div style="display:flex;gap:5px;margin-top:6px;margin-bottom:8px;">
-            <button id="mf-dock-pull3" class="mf-btn" style="flex:1;justify-content:center;padding:4px 6px;font-size:11px;" title="今天精力充沛？提前拉取后续 3 项到今天读" type="button">⏩ 提前多读 +3</button>
-            <button id="mf-dock-unlimited" class="mf-btn ${isUnlimitedToday ? 'mf-btn--primary' : ''}" style="padding:4px 7px;font-size:11px;" title="打破每日数量限制，今天想读多少读多少（明天自动恢复）" type="button">${isUnlimitedToday ? '🔥 不限量中' : '🔥 今日不限量'}</button>
+            <button id="mf-dock-pull3" class="mf-btn" style="flex:1;justify-content:center;padding:4px 6px;font-size:11px;" title="按章节顺序提前拉取后续 3 项到今天读" type="button">⏩ 提前多读 +3</button>
+            <button id="mf-dock-unlimited" class="mf-btn ${isUnlimitedToday ? 'mf-btn--primary' : ''}" style="padding:4px 7px;font-size:11px;" title="打破每日数量限制，今天想读多少读多少（明天自动恢复）" type="button">${isUnlimitedToday ? '🔥 不限量' : '🔥 不限量'}</button>
+            <button id="mf-dock-fix-order" class="mf-btn" style="padding:4px 7px;font-size:11px;" title="强制按教材 01→02→03 章节顺序校准排程" type="button">🔢 校序</button>
           </div>
 
           <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-bottom:6px;">
@@ -295,6 +297,9 @@ export class DockPanelController {
           this.callbacks.onOpenPdfInSiYuan(activeNode.sourceAnchor.pdfAsset, activeNode.sourceAnchor.pdfPage ?? 1);
         }
       });
+      this.container.querySelector('#mf-dn-pdfanno')?.addEventListener('click', () => {
+        this.callbacks.onOpenPdfAnnotations(activeNode.blockId, activeNode.sourceAnchor?.pdfAsset ?? null);
+      });
       this.container.querySelector('#mf-dn-aiexp')?.addEventListener('click', () => this.callbacks.onOpenAiExplain(activeNode.blockId));
       this.container.querySelector('#mf-dn-selcard')?.addEventListener('click', () => this.callbacks.onSelectionToCard());
       this.container.querySelector('#mf-dn-extract')?.addEventListener('click', () => void this.callbacks.onExtractSelection());
@@ -380,6 +385,12 @@ export class DockPanelController {
       const next = !isUnlimitedToday;
       await this.repo.addTodayExtraStudyBudget({ unlimited: next });
       showMessage(next ? '已开启「今日不限量畅学」（明天 04:00 自动恢复日常预算）' : '已恢复今日正常预算');
+      this.callbacks.onStateChanged();
+    });
+
+    this.container.querySelector('#mf-dock-fix-order')?.addEventListener('click', async () => {
+      const fixed = await this.repo.repairBookSequenceOrder();
+      showMessage(fixed > 0 ? `已按书本章节顺序校准 ${fixed} 个小节的排程！` : '当前所有教材章节顺序已完全正确');
       this.callbacks.onStateChanged();
     });
 

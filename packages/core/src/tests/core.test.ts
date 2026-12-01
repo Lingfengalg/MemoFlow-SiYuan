@@ -761,3 +761,43 @@ test('v0.6.0 Smart Time-Budget Triage, Exam Goal Deadline Planner, Exam-Day R(t)
   assert.equal(mockQs.length, 2);
   assert.ok(mockQs.every((q) => q.notebookId === 'nb_exam'));
 });
+
+test('v0.8.1 Strict sequential book chapter ordering never jumps ahead to later chapters', () => {
+  const now = Date.UTC(2026, 11, 1, 10, 0, 0);
+  // Deliberately pass chapters in scrambled order with reversed random IDs & later chapter slightly more overdue
+  const bookRoot = 'book_linalg_root';
+  const mkChapter = (id: string, seq: number, title: string, dueOffsetMs: number): IrNodeRecord => ({
+    blockId: id,
+    rootDocId: id,
+    notebookId: 'nb_math',
+    parentBlockId: bookRoot,
+    pathNodeIds: ['nb_math', bookRoot, id],
+    title,
+    kind: 'topic',
+    lifecycle: 'active',
+    explicitPriority: 2,
+    effectivePriority: 2,
+    createdAt: now - 100_000,
+    dueAt: now + dueOffsetMs,
+    postponeUntil: null,
+    intervalMs: 86_400_000,
+    reps: 0,
+    lapses: 0,
+    lastHandledAt: null,
+    sequenceOrder: seq,
+  });
+
+  const nodes: IrNodeRecord[] = [
+    mkChapter('aaa_ch11', 60, '60_11.2 范数与条件数', -60_000),
+    mkChapter('zzz_ch01', 1, '线性代数 · 01_出版说明', -10_000),
+    mkChapter('mmm_ch03', 3, '线性代数 · 03_第5版前言', -20_000),
+    mkChapter('bbb_ch02', 2, '线性代数 · 02_致中文版读者', -30_000),
+  ];
+
+  const q = composeUnifiedFlowQueue({ nodes, nowMs: now, mode: 'reading-only' });
+  assert.deepEqual(
+    q.queue.map((e) => e.blockId),
+    ['zzz_ch01', 'bbb_ch02', 'mmm_ch03', 'aaa_ch11'],
+    'Chapters within the SAME book must strictly follow 1 -> 2 -> 3 -> 60 order',
+  );
+});

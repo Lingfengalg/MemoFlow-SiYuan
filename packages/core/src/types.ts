@@ -118,6 +118,8 @@ export interface IrNodeRecord {
   readingAnchorBlockId?: string | null;
   /** Optional quick bookmark note for resuming reading */
   readingNote?: string;
+  /** Optional 1-based chapter/section order inside a sequential book or split document */
+  sequenceOrder?: number;
   /** Exact quotes already extracted/clozed from this Topic so prose can highlight them (anti-duplicate IR) */
   extractedQuotes?: string[];
   /** FSRS card snapshot (for item / exercise) */
@@ -233,6 +235,17 @@ export interface AiExplanationRecord {
   explanationMd: string;
   siyuanBlockId?: string | null;
   createdAt: number;
+}
+
+export interface NativePdfAnnotation {
+  id: string;
+  pdfAsset: string;
+  /** 1-based PDF page number */
+  page: number;
+  content: string;
+  color: string;
+  isRect: boolean;
+  rect?: [number, number, number, number] | null;
 }
 
 export type ActivityEventType =

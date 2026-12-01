@@ -23,6 +23,7 @@ import {
   renderPdfSectionDocumentMarkdown,
   resolveExamGoalNodes,
   resolveInheritedPriority,
+  resolveNodeSequenceOrder,
   scheduleReadingAdvance,
   scheduleReadingSnooze,
   selectMockExamQuestions,
@@ -53,6 +54,7 @@ import {
   type MockExamAnswerRecord,
   type MockExamSessionRecord,
   type MockExamStrategy,
+  type NativePdfAnnotation,
   type NodeKind,
   type PdfChapterPlan,
   type PlannedPdfSection,
@@ -645,12 +647,27 @@ export class MemoFlowRepository {
         const aSameStream = (a.kind === 'topic' || a.kind === 'excerpt') === wantReading ? 0 : 1;
         const bSameStream = (b.kind === 'topic' || b.kind === 'excerpt') === wantReading ? 0 : 1;
         if (aSameStream !== bSameStream) return aSameStream - bSameStream;
+        // When skipping inside a sequential book, ALWAYS pull the next chapter of the SAME book first!
+        if (node.parentBlockId) {
+          const aSameBook = a.parentBlockId === node.parentBlockId ? 0 : 1;
+          const bSameBook = b.parentBlockId === node.parentBlockId ? 0 : 1;
+          if (aSameBook !== bSameBook) return aSameBook - bSameBook;
+          if (aSameBook === 0) {
+            const aSeq = resolveNodeSequenceOrder(a);
+            const bSeq = resolveNodeSequenceOrder(b);
+            if (aSeq !== null && bSeq !== null && aSeq !== bSeq) return aSeq - bSeq;
+          }
+        }
         const aPostponed = a.postponeUntil && a.postponeUntil > nowMs ? 0 : 1;
         const bPostponed = b.postponeUntil && b.postponeUntil > nowMs ? 0 : 1;
         if (aPostponed !== bPostponed) return aPostponed - bPostponed;
         const aEff = Math.max(a.dueAt ?? 0, a.postponeUntil ?? 0);
         const bEff = Math.max(b.dueAt ?? 0, b.postponeUntil ?? 0);
-        return aEff - bEff || a.effectivePriority - b.effectivePriority;
+        if (aEff !== bEff) return aEff - bEff;
+        const aSeq = resolveNodeSequenceOrder(a) ?? Number.MAX_SAFE_INTEGER;
+        const bSeq = resolveNodeSequenceOrder(b) ?? Number.MAX_SAFE_INTEGER;
+        if (aSeq !== bSeq) return aSeq - bSeq;
+        return a.effectivePriority - b.effectivePriority;
       });
 
     const pulledNode = upcomingCandidates[0] ?? null;
@@ -709,17 +726,27 @@ export class MemoFlowRepository {
         return effDue !== null && effDue > nowMs;
       })
       .sort((a, b) => {
+        if (a.parentBlockId && a.parentBlockId === b.parentBlockId) {
+          const aSeq = resolveNodeSequenceOrder(a);
+          const bSeq = resolveNodeSequenceOrder(b);
+          if (aSeq !== null && bSeq !== null && aSeq !== bSeq) return aSeq - bSeq;
+        }
         const aEff = Math.max(a.dueAt ?? 0, a.postponeUntil ?? 0);
         const bEff = Math.max(b.dueAt ?? 0, b.postponeUntil ?? 0);
-        return aEff - bEff || a.effectivePriority - b.effectivePriority;
+        if (aEff !== bEff) return aEff - bEff;
+        const aSeq = resolveNodeSequenceOrder(a) ?? Number.MAX_SAFE_INTEGER;
+        const bSeq = resolveNodeSequenceOrder(b) ?? Number.MAX_SAFE_INTEGER;
+        if (aSeq !== bSeq) return aSeq - bSeq;
+        return a.effectivePriority - b.effectivePriority;
       });
 
     const chosen = upcoming.slice(0, wantCount);
     let readAdded = 0;
     let fsrsAdded = 0;
-    for (const n of chosen) {
+    for (let idx = 0; idx < chosen.length; idx++) {
+      const n = chosen[idx]!;
       n.postponeUntil = null;
-      n.dueAt = nowMs;
+      n.dueAt = nowMs + idx * 1000;
       if (n.kind === 'topic' || n.kind === 'excerpt') readAdded += 1;
       else fsrsAdded += 1;
       await this.syncBlockAttrs(n);
@@ -892,13 +919,14 @@ export class MemoFlowRepository {
         explicitPriority: sec.priority,
         effectivePriority: sec.priority,
         createdAt: nowMs,
-        dueAt: sec.dueAt,
+        dueAt: sec.dueAt + i * 1000,
         postponeUntil: null,
         intervalMs: this.state.rules.readingInitialIntervalMs,
         reps: 0,
         lapses: 0,
         lastHandledAt: null,
         readingScrollRatio: 0,
+        sequenceOrder: i + 1,
         frontMd: sec.markdown,
         sourceAnchor: { notebookId, docId: secDocId, blockId: secDocId },
       };
@@ -1407,19 +1435,222 @@ export class MemoFlowRepository {
     return this.deleteNodes(idsToRemove, options);
   }
 
-  public async cleanupOrphanNodes(): Promise<string[]> {
+  public async cleanupOrphanNodes(options: { graceMs?: number } = {}): Promise<string[]> {
     await this.load();
-    const allIds = Object.keys(this.state.nodes);
+    const nowMs = Date.now();
+    const graceMs = options.graceMs ?? 0;
+    const allIds = Object.keys(this.state.nodes).filter((id) => {
+      const node = this.state.nodes[id];
+      return node && (graceMs <= 0 || nowMs - node.createdAt > graceMs);
+    });
     if (allIds.length === 0) return [];
     const existing = await this.api.findExistingBlockIds(allIds);
     if (existing.size === 0) {
       const probe = await this.api.listNotebooks().catch(() => null);
       if (!probe) return [];
     }
-    const orphanIds = allIds.filter((id) => !existing.has(id));
-    if (orphanIds.length === 0) return [];
-    await this.deleteNodes(orphanIds, { alsoDeleteInSiYuan: false });
-    return orphanIds;
+    const candidates = allIds.filter((id) => !existing.has(id));
+    if (candidates.length === 0) return [];
+
+    // Double-verify every candidate with a direct LIMIT 1 lookup before removing from MemoFlow state!
+    const confirmedOrphans: string[] = [];
+    for (const id of candidates) {
+      const direct = await this.api.getBlockById(id).catch(() => null);
+      if (!direct) confirmedOrphans.push(id);
+    }
+    if (confirmedOrphans.length === 0) return [];
+    await this.deleteNodes(confirmedOrphans, { alsoDeleteInSiYuan: false });
+    return confirmedOrphans;
+  }
+
+  /**
+   * Repairs sequential book chapter ordering (e.g. after importing a multi-chapter textbook or
+   * if any chapters were re-enrolled out of order): ensures 1..N `sequenceOrder`, restores
+   * monotonically increasing staggered due dates, and reconnects missing chapters to their Dive.
+   */
+  public async repairBookSequenceOrder(scopeParentId?: string | null, nowMs = Date.now()): Promise<number> {
+    await this.load();
+    const byParent = new Map<string, IrNodeRecord[]>();
+    for (const n of Object.values(this.state.nodes)) {
+      if (n.lifecycle !== 'active') continue;
+      if (n.kind !== 'topic' && n.kind !== 'excerpt') continue;
+      if (!n.parentBlockId) continue;
+      if (scopeParentId && n.parentBlockId !== scopeParentId) continue;
+      const arr = byParent.get(n.parentBlockId) ?? [];
+      arr.push(n);
+      byParent.set(n.parentBlockId, arr);
+    }
+
+    let repairedCount = 0;
+    for (const [parentId, children] of byParent.entries()) {
+      if (children.length < 2) continue;
+
+      // Resolve SiYuan hpath numeric prefix (e.g. "01_", "60_") so exact chapter order is known
+      const withOrder: Array<{ node: IrNodeRecord; order: number }> = [];
+      for (let i = 0; i < children.length; i++) {
+        const n = children[i]!;
+        let seq = resolveNodeSequenceOrder(n);
+        if (seq === null) {
+          const blk = await this.api.getBlockById(n.blockId).catch(() => null);
+          const leaf = blk?.hpath?.split('/').pop() || blk?.content || '';
+          const m = leaf.match(/^(\d{1,4})_/);
+          if (m?.[1]) seq = Number(m[1]);
+        }
+        withOrder.push({ node: n, order: seq ?? 100_000 + i });
+      }
+
+      const hasExplicitSeq = withOrder.some((x) => x.order < 100_000);
+      if (!hasExplicitSeq) continue;
+
+      withOrder.sort(
+        (a, b) =>
+          a.order - b.order ||
+          a.node.blockId.localeCompare(b.node.blockId),
+      );
+
+      // Anchor start date at the earliest unread chapter (today if none earlier)
+      const firstUnread = withOrder.find((x) => x.node.reps === 0)?.node ?? withOrder[0]!.node;
+      const baseDue = Math.min(firstUnread.dueAt ?? nowMs, nowMs);
+      const dayMs = 86_400_000;
+
+      // Ensure Dive referencing this book includes all chapters
+      const matchingDive = Object.values(this.state.dives).find((d) => d.sourceIds.includes(parentId));
+
+      let unreadOffset = 0;
+      for (let i = 0; i < withOrder.length; i++) {
+        const { node, order } = withOrder[i]!;
+        const targetSeq = order < 100_000 ? order : i + 1;
+        let changed = false;
+
+        if (node.sequenceOrder !== targetSeq) {
+          node.sequenceOrder = targetSeq;
+          changed = true;
+        }
+        if (node.kind === 'excerpt' && /^\d{1,4}_/.test(node.title)) {
+          node.kind = 'topic';
+          changed = true;
+        }
+        if (!node.sourceAnchor?.pdfAsset) {
+          const live = await this.getLiveBlockContent(node.blockId).catch(() => null);
+          if (live?.pdfAsset) {
+            node.sourceAnchor = {
+              ...(node.sourceAnchor ?? { notebookId: node.notebookId, docId: node.rootDocId, blockId: node.blockId }),
+              pdfAsset: live.pdfAsset,
+              pdfPage: node.sourceAnchor?.pdfPage ?? 1,
+            };
+            changed = true;
+          }
+        }
+        if (matchingDive && !matchingDive.sourceIds.includes(node.blockId)) {
+          matchingDive.sourceIds.push(node.blockId);
+          changed = true;
+        }
+        // Only normalize unread chapters so already-studied chapters keep their real reading interval
+        if (node.reps === 0) {
+          const expectedMinDue = baseDue + unreadOffset * dayMs + unreadOffset * 1000;
+          unreadOffset += 1;
+          const curDue = node.dueAt ?? nowMs;
+          // If this chapter was pushed out of order (earlier than expected or way behind), align it sequentially!
+          if (curDue < expectedMinDue - dayMs * 0.5 || curDue > expectedMinDue + dayMs * 1.5) {
+            node.dueAt = expectedMinDue;
+            node.postponeUntil = null;
+            changed = true;
+          }
+          // Restore gentle priority gradient P2 -> P3 -> P4 -> P5 along chapter progress if corrupted
+          const ratio = withOrder.length > 1 ? i / (withOrder.length - 1) : 0;
+          const gradPrio = Math.min(5, 2 + Math.floor(ratio * 4)) as PushQueuePriority;
+          if (node.explicitPriority === null && node.effectivePriority !== gradPrio) {
+            node.explicitPriority = gradPrio;
+            node.effectivePriority = gradPrio;
+            changed = true;
+          }
+        }
+        if (changed) {
+          repairedCount += 1;
+          await this.syncBlockAttrs(node);
+        }
+      }
+    }
+
+    if (repairedCount > 0) {
+      await this.saveState();
+    }
+    return repairedCount;
+  }
+
+  /**
+   * Lists native SiYuan PDF annotations (.pdf.sya) for the PDF attached to `blockId`,
+   * tagging which ones have already been imported into MemoFlow so there are zero duplicates.
+   */
+  public async listNativePdfAnnotations(
+    blockId: string,
+    pdfAssetOverride?: string | null,
+  ): Promise<{ pdfAsset: string | null; annotations: Array<NativePdfAnnotation & { imported: boolean }> }> {
+    await this.load();
+    const node = this.state.nodes[blockId];
+    const live = await this.getLiveBlockContent(blockId).catch(() => null);
+    const pdfAsset = pdfAssetOverride ?? node?.sourceAnchor?.pdfAsset ?? live?.pdfAsset ?? null;
+    if (!pdfAsset) return { pdfAsset: null, annotations: [] };
+
+    const rawList = await this.api.getFileAnnotations(pdfAsset);
+    const existingQuotes = new Set<string>(node?.extractedQuotes ?? []);
+    const existingChildren = Object.values(this.state.nodes).filter(
+      (n) => n.parentBlockId === blockId || n.rootDocId === (node?.rootDocId ?? blockId),
+    );
+    const existingTextBlob = [
+      live?.markdown ?? '',
+      ...existingChildren.map((c) => `${c.frontMd ?? ''}\n${c.backMd ?? ''}`),
+    ].join('\n');
+
+    return {
+      pdfAsset,
+      annotations: rawList.map((a) => ({
+        ...a,
+        imported: existingQuotes.has(a.id) || existingTextBlob.includes(`${a.pdfAsset}/${a.id}`),
+      })),
+    };
+  }
+
+  /**
+   * Imports a native SiYuan PDF annotation (.pdf.sya) as a real anchored SiYuan block with a
+   * clickable `<<assets/file.pdf/annoId "label">>` backlink and enrolls it into MemoFlow.
+   */
+  public async importNativePdfAnnotation(
+    sourceBlockId: string,
+    annotation: NativePdfAnnotation,
+    nowMs = Date.now(),
+  ): Promise<IrNodeRecord> {
+    await this.load();
+    const label = (annotation.content || `PDF 第 ${annotation.page} 页${annotation.isRect ? '矩形框选标注' : '高亮标注'}`)
+      .replace(/"/g, "'")
+      .slice(0, 48);
+    const refLink = `<<${annotation.pdfAsset}/${annotation.id} "${label}">>`;
+    const body = annotation.content
+      ? `${annotation.content}\n\n来源标注：${refLink}（第 ${annotation.page} 页）`
+      : `原生 PDF 矩形标注（第 ${annotation.page} 页）：${refLink}`;
+
+    const excerpt = await this.extractFromBlock(
+      sourceBlockId,
+      body,
+      { title: `PDF p.${annotation.page} · ${label.slice(0, 36)}` },
+      nowMs,
+    );
+    excerpt.sourceAnchor = {
+      ...(excerpt.sourceAnchor ?? {}),
+      pdfAsset: annotation.pdfAsset,
+      pdfPage: annotation.page,
+      quote: annotation.content || label,
+    };
+
+    const parent = this.state.nodes[sourceBlockId];
+    if (parent) {
+      const q = parent.extractedQuotes ?? [];
+      if (!q.includes(annotation.id)) {
+        parent.extractedQuotes = [...q, annotation.id].slice(-80);
+      }
+    }
+    await this.saveState();
+    return excerpt;
   }
 
   public async bringNodeToToday(blockId: string, nowMs = Date.now()): Promise<IrNodeRecord> {
@@ -2289,13 +2520,14 @@ export class MemoFlowRepository {
         explicitPriority: s.priority,
         effectivePriority: s.priority,
         createdAt: nowMs,
-        dueAt: s.dueAt,
+        dueAt: s.dueAt + i * 1000,
         postponeUntil: null,
         intervalMs: this.state.rules.readingInitialIntervalMs,
         reps: 0,
         lapses: 0,
         lastHandledAt: null,
         readingScrollRatio: 0,
+        sequenceOrder: i + 1,
         frontMd: s.leadSummary || undefined,
         sourceAnchor: {
           notebookId: input.notebookId,
@@ -2346,7 +2578,7 @@ export class MemoFlowRepository {
     const autoEnrolledIds: string[] = [];
 
     // 0. Silently purge orphaned nodes whose underlying SiYuan doc/block was deleted by the user
-    await this.cleanupOrphanNodes().catch(() => []);
+    await this.cleanupOrphanNodes({ graceMs: 30_000 }).catch(() => []);
 
     // 1. Auto-enroll new docs inside watched notebooks
     for (const nbId of auto.watchedNotebookIds) {
@@ -2392,30 +2624,43 @@ export class MemoFlowRepository {
       const safeRoot = rootId.replace(/'/g, "''");
       const rows = await this.api
         .querySql(
-          `SELECT id, parent_id, root_id, box, path, hpath, type, content, markdown FROM blocks WHERE path LIKE '%/${safeRoot}/%' AND type = 'd' ORDER BY created DESC LIMIT 120`,
+          `SELECT id, parent_id, root_id, box, path, hpath, type, content, markdown FROM blocks WHERE path LIKE '%/${safeRoot}/%' AND type = 'd' ORDER BY created ASC LIMIT 500`,
         )
         .catch(() => []);
+      const existingSiblings = Object.values(this.state.nodes).filter((n) => n.parentBlockId === rootId);
+      let maxSiblingDue = existingSiblings.reduce((mx, s) => Math.max(mx, s.dueAt ?? 0), 0);
+
       for (const blk of rows) {
         if (this.state.nodes[blk.id]) continue;
         const pathNodeIds = buildPathIds(blk.box, blk.path, blk.root_id, blk.id);
+        const title = blk.content?.trim() || blk.hpath.split('/').pop() || blk.id;
+        const seq = resolveNodeSequenceOrder({ title });
+        // If this book already has staggered future chapters, place newly discovered chapters AFTER
+        // the existing sequence rather than jumping ahead of Chapter 1 into today #1!
+        let initialDue = nowMs;
+        if (maxSiblingDue > nowMs + 86_400_000) {
+          maxSiblingDue += 86_400_000;
+          initialDue = maxSiblingDue;
+        }
         const node: IrNodeRecord = {
           blockId: blk.id,
           rootDocId: blk.root_id,
           notebookId: blk.box,
           parentBlockId: rootId,
           pathNodeIds,
-          title: blk.content?.trim() || blk.hpath.split('/').pop() || blk.id,
+          title,
           kind: 'excerpt',
           lifecycle: 'active',
           explicitPriority: null,
           effectivePriority: this.resolvePriorityForPath(auto.autoEnrollDefaultPriority, pathNodeIds),
           createdAt: nowMs,
-          dueAt: nowMs,
+          dueAt: initialDue,
           postponeUntil: null,
           intervalMs: this.state.rules.readingInitialIntervalMs,
           reps: 0,
           lapses: 0,
           lastHandledAt: null,
+          ...(seq !== null ? { sequenceOrder: seq } : {}),
           sourceAnchor: { notebookId: blk.box, docId: blk.root_id, blockId: blk.id },
         };
         this.state.nodes[blk.id] = node;

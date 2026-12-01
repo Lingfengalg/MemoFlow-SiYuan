@@ -28,6 +28,7 @@ import {
 } from './ui/AiExplanationModal.js';
 import { openDeleteNodesDialog } from './ui/DeleteConfirmModal.js';
 import { openExternalImportModal } from './ui/ExternalImportModal.js';
+import { openPdfAnnotationsModal } from './ui/PdfAnnotationsModal.js';
 import { openPdfAutoImportModal } from './ui/PdfAutoImportModal.js';
 import { openQuickCardReviewDialog } from './ui/QuickCardReviewModal.js';
 import { openSplitMarkdownModal } from './ui/SplitMarkdownModal.js';
@@ -187,6 +188,75 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     });
   };
 
+  /**
+   * Hooks SiYuan's official `open-menu-fileannotationref` event:
+   * Right-clicking ANY pasted native PDF annotation ref (`<<assets/xxx.pdf/id "text">>`) inside SiYuan
+   * immediately offers 1-click MemoFlow Flashcard / Incremental Excerpt / AI Deep Explanation!
+   */
+  private onFileAnnotationRefMenu = (e: CustomEvent) => {
+    const detail = e.detail as {
+      menu?: { addItem: (item: Record<string, unknown>) => void };
+      element?: HTMLElement;
+      protyle?: IProtyle;
+    };
+    if (!detail?.menu) return;
+    const refEl = detail.element;
+    const rawId = refEl?.getAttribute('data-id') || '';
+    const refText = refEl?.textContent?.trim() || '';
+    const hostBlockId =
+      refEl?.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId ||
+      detail.protyle?.block?.rootID ||
+      this.getActiveRootDocId();
+    if (!hostBlockId) return;
+
+    const refMd = rawId ? `<<${rawId} "${refText.replace(/"/g, "'") || 'PDF 标注'}">>` : refText;
+    const fullText = refText ? `${refText}\n\n来源 PDF 标注：${refMd}` : refMd;
+    const pdfAsset = rawId.includes('.pdf/') ? rawId.slice(0, rawId.indexOf('.pdf/') + 4) : null;
+
+    detail.menu.addItem({
+      icon: 'iconMemoFlow',
+      label: 'MemoFlow：⚡ 将此 PDF 标注转为 FSRS 闪卡',
+      click: () => {
+        const node = this.repo.state.nodes[hostBlockId];
+        openQuickSelectionToCardDialog({
+          repo: this.repo,
+          sourceBlockId: hostBlockId,
+          initialSelection: fullText,
+          defaultTitle: refText.slice(0, 36) || 'PDF 标注闪卡',
+          defaultPriority: node?.effectivePriority ?? 2,
+          sourceLabel: '来自思源原生 PDF 标注',
+          onCreated: () => void this.refreshAllViews(),
+        });
+      },
+    });
+    detail.menu.addItem({
+      icon: 'iconMemoFlow',
+      label: 'MemoFlow：✂ 将此 PDF 标注加入渐进摘录',
+      click: async () => {
+        try {
+          await this.repo.extractFromBlock(hostBlockId, fullText, { title: refText.slice(0, 42) || 'PDF 标注摘录' });
+          showMessage('已将该 PDF 标注加入渐进阅读队列');
+          await this.refreshAllViews();
+        } catch (err) {
+          showMessage(err instanceof Error ? err.message : String(err), 4000, 'error');
+        }
+      },
+    });
+    detail.menu.addItem({
+      icon: 'iconMemoFlow',
+      label: 'MemoFlow：🤖 让 AI 深度精讲此标注',
+      click: () => {
+        openAiExplanationModal({
+          repo: this.repo,
+          sourceBlockId: hostBlockId,
+          pdfAsset,
+          autoRequestOnOpen: true,
+          onMutated: () => void this.refreshAllViews(),
+        });
+      },
+    });
+  };
+
   onload(): void {
     const fe = getFrontend();
     this.isMobile = fe === 'mobile' || fe === 'browser-mobile';
@@ -247,6 +317,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
           onExtractSelection: () => this.handleExtractActiveSelection(),
           onSelectionToCard: () => this.handleSelectionToCard(),
           onOpenAiExplain: (blockId) => this.openAiExplainForBlock(blockId ?? undefined, false),
+          onOpenPdfAnnotations: (blockId, pdfAsset) => this.openPdfAnnotationsForBlock(blockId, pdfAsset),
           onOpenFlow: (opts) => this.openFlowWorkspace(opts),
           onOpenPdfAutoImport: () => this.openPdfAutoImport(),
           onOpenExternalImport: () =>
@@ -336,9 +407,10 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       callback: () => this.handleSelectionToCard(),
     });
 
-    // 6. Native SiYuan block menu, document title menu & zero-click Auto-Track listeners
+    // 6. Native SiYuan block menu, document title menu, PDF annotation ref menu & zero-click Auto-Track listeners
     this.eventBus.on('click-blockicon', this.onBlockIconClick);
     this.eventBus.on('click-editortitleicon', this.onEditorTitleIconClick);
+    this.eventBus.on('open-menu-fileannotationref', this.onFileAnnotationRefMenu);
     this.eventBus.on('switch-protyle', this.onProtyleActivity);
     this.eventBus.on('loaded-protyle-static', this.onProtyleActivity);
     document.addEventListener('pointerup', this.onDocumentPointerOrKey, true);
@@ -352,6 +424,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
   onunload(): void {
     this.eventBus.off('click-blockicon', this.onBlockIconClick);
     this.eventBus.off('click-editortitleicon', this.onEditorTitleIconClick);
+    this.eventBus.off('open-menu-fileannotationref', this.onFileAnnotationRefMenu);
     this.eventBus.off('switch-protyle', this.onProtyleActivity);
     this.eventBus.off('loaded-protyle-static', this.onProtyleActivity);
     document.removeEventListener('pointerup', this.onDocumentPointerOrKey, true);
@@ -490,7 +563,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
           : ''
       }
       <button class="mf-btn mf-nb-skip" style="padding:2px 8px;font-size:11px;" title="跳过今天，把后续顺延往前补位" type="button">⏭ 跳过补位</button>
-      ${pdfAsset ? `<button class="mf-btn mf-nb-pdf" style="padding:2px 8px;font-size:11px;" type="button">📄 思源原生开 PDF</button>` : ''}
+      ${pdfAsset ? `<button class="mf-btn mf-nb-pdf" style="padding:2px 8px;font-size:11px;" type="button">📄 思源原生开 PDF</button><button class="mf-btn mf-nb-pdfanno" style="padding:2px 8px;font-size:11px;" title="一键同步思源原生 PDF 中的高亮与矩形标注入队或转卡" type="button">📌 PDF标注</button>` : ''}
       <button class="mf-btn mf-nb-aiexp" style="padding:2px 8px;font-size:11px;" title="让 AI 对本页做最详细的讲解，并可划选不懂部分一键制卡 (Alt+Shift+G)" type="button">🤖 AI 精讲${expCount > 0 ? ` (${expCount})` : ''}</button>
       <button class="mf-btn mf-nb-selcard" style="padding:2px 8px;font-size:11px;" title="把当前思源文档或 AI 精讲中划选的不懂部分直接存成闪卡 (Alt+Shift+C)" type="button">⚡ 选区转卡</button>
       <button class="mf-btn mf-nb-extract" style="padding:2px 8px;font-size:11px;" type="button">✂ 摘录选区</button>
@@ -535,6 +608,9 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     });
     bar.querySelector('.mf-nb-pdf')?.addEventListener('click', () => {
       if (pdfAsset) this.openPdfInSiYuan(pdfAsset, node.sourceAnchor?.pdfPage ?? 1);
+    });
+    bar.querySelector('.mf-nb-pdfanno')?.addEventListener('click', () => {
+      this.openPdfAnnotationsForBlock(node.blockId, pdfAsset);
     });
     bar.querySelector('.mf-nb-aiexp')!.addEventListener('click', () => this.openAiExplainForBlock(node.blockId, false));
     bar.querySelector('.mf-nb-selcard')!.addEventListener('click', () => this.handleSelectionToCard(node.blockId));
@@ -698,6 +774,16 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     } catch (err) {
       showMessage(err instanceof Error ? err.message : String(err), 4000, 'error');
     }
+  }
+
+  private openPdfAnnotationsForBlock(blockId: string, pdfAsset?: string | null): void {
+    openPdfAnnotationsModal({
+      repo: this.repo,
+      sourceBlockId: blockId,
+      pdfAsset: pdfAsset ?? this.repo.state.nodes[blockId]?.sourceAnchor?.pdfAsset ?? null,
+      onOpenPdf: (path, page) => this.openPdfInSiYuan(path, page),
+      onMutated: () => void this.refreshAllViews(),
+    });
   }
 
   private openAiExplainForBlock(blockId?: string, autoRequestOnOpen = false): void {

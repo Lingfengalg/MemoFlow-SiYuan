@@ -6,6 +6,10 @@ export interface DispersionCandidate {
   intervalMs: number;
   priority: number;
   pathNodeIds: readonly string[];
+  /** Optional book/parent container ID to preserve strict chapter order within the same book */
+  bookGroupId?: string | null;
+  /** Optional 1-based sequential chapter/section index inside bookGroupId */
+  sequenceOrder?: number | null;
 }
 
 function comparePaths(a: readonly string[], b: readonly string[]): number {
@@ -48,11 +52,28 @@ export function sortByPriorityAndOverduePressure<T extends DispersionCandidate>(
 
   scored.sort((a, b) => {
     if (a.entry.priority !== b.entry.priority) return a.entry.priority - b.entry.priority;
+    // Within the SAME book/split-document, ALWAYS preserve strict front-to-back chapter order!
+    if (
+      a.entry.bookGroupId &&
+      a.entry.bookGroupId === b.entry.bookGroupId &&
+      a.entry.sequenceOrder != null &&
+      b.entry.sequenceOrder != null &&
+      a.entry.sequenceOrder !== b.entry.sequenceOrder
+    ) {
+      return a.entry.sequenceOrder - b.entry.sequenceOrder;
+    }
     const pDiff = b.pressure - a.pressure;
     if (Math.abs(pDiff) > 1e-9) return pDiff;
     const da = a.entry.dueAt ?? 0;
     const db = b.entry.dueAt ?? 0;
     if (da !== db) return da - db;
+    if (
+      a.entry.sequenceOrder != null &&
+      b.entry.sequenceOrder != null &&
+      a.entry.sequenceOrder !== b.entry.sequenceOrder
+    ) {
+      return a.entry.sequenceOrder - b.entry.sequenceOrder;
+    }
     const pathCmp = comparePaths(a.entry.pathNodeIds, b.entry.pathNodeIds);
     if (pathCmp !== 0) return pathCmp;
     return a.entry.id.localeCompare(b.entry.id);

@@ -661,7 +661,65 @@ try {
   });
   assert.equal(aiExcerptCard.effectivePriority, 1);
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.8.0 AI DEEP EXPLANATION & HIGHLIGHT-TO-CARD) PASSED!', {
+  // 14. v0.8.1 Regression tests: >64 docs SQL LIMIT fix, strict book sequence repair & native SiYuan PDF .sya annotations!
+  // Create 68 real docs (exceeding SiYuan SQL default LIMIT 64) and verify findExistingBlockIds finds ALL 68!
+  const bulkIds = [];
+  for (let k = 0; k < 68; k++) {
+    const id = await api.createDocWithMd(notebookId, `/极限测试68章/${String(k + 1).padStart(2, '0')}_节`, `# 第 ${k + 1} 节`);
+    bulkIds.push(id);
+  }
+  // Wait for SQLite index of last doc
+  for (let i = 0; i < 30; i++) {
+    if (await api.getBlockById(bulkIds[67])) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const foundSet = await api.findExistingBlockIds(bulkIds);
+  assert.equal(foundSet.size, 68, `findExistingBlockIds MUST return all 68 docs without SiYuan LIMIT 64 truncation (got ${foundSet.size})`);
+
+  // Test native SiYuan PDF .sya annotation read & import via official /api/asset/setFileAnnotation & /api/asset/getFileAnnotation!
+  const annoPdfAsset = Object.values(sectionPdfAssetPaths)[0];
+  assert.ok(annoPdfAsset, 'Expected split PDF asset path');
+  const fakeSya = JSON.stringify({
+    '20261201105000-pdfan01': {
+      color: 'var(--b3-pdf-background1)',
+      content: '向量空间的核心公理：对加法和数乘封闭',
+      type: 'text',
+      pages: [{ index: 0, positions: [[72, 600, 320, 620]] }],
+    },
+    '20261201105000-pdfan02': {
+      color: 'var(--b3-pdf-background2)',
+      content: '',
+      mode: 'rect',
+      pages: [{ index: 0, positions: [[100, 400, 420, 520]] }],
+    },
+  });
+  await api.postJson('/api/asset/setFileAnnotation', {
+    path: `${annoPdfAsset}.sya`,
+    data: fakeSya,
+  });
+  const nativeAnnos = await repo.listNativePdfAnnotations(imported.createdSectionDocIds[0], annoPdfAsset);
+  assert.equal(nativeAnnos.annotations.length, 2, 'Must parse both text & rect native SiYuan PDF annotations');
+  assert.equal(nativeAnnos.annotations[0].imported, false);
+  const importedAnnoNode = await repo.importNativePdfAnnotation(
+    imported.createdSectionDocIds[0],
+    nativeAnnos.annotations[0],
+  );
+  assert.ok(importedAnnoNode.frontMd.includes(`<<${annoPdfAsset}/20261201105000-pdfan01`), 'Imported excerpt must include clickable native PDF annotation ref');
+  const nativeAnnosAfter = await repo.listNativePdfAnnotations(imported.createdSectionDocIds[0], annoPdfAsset);
+  assert.equal(nativeAnnosAfter.annotations[0].imported, true, 'Imported annotation must be marked deduplicated');
+
+  // Test repairBookSequenceOrder restores scrambled chapters back into strict 1 -> 2 -> 3 order
+  repo.state.nodes[imported.createdSectionDocIds[2]].dueAt = Date.now() - 86_400_000;
+  repo.state.nodes[imported.createdSectionDocIds[2]].reps = 0;
+  await repo.saveState();
+  const repairedN = await repo.repairBookSequenceOrder();
+  assert.ok(repairedN >= 1, 'repairBookSequenceOrder must fix out-of-order chapters');
+  assert.ok(
+    repo.state.nodes[imported.createdSectionDocIds[2]].dueAt >= repo.state.nodes[imported.createdSectionDocIds[1]].dueAt,
+    'Chapter 3 dueAt must NOT precede Chapter 2 after sequence repair',
+  );
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.8.1 >64-DOC LIMIT FIX, BOOK ORDER & NATIVE PDF ANNOTATIONS) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,
@@ -682,6 +740,9 @@ try {
     pngBytesVerified: mcpAnchor.images[0].bytes,
     aiExplanationBlockId: publishedExp.siyuanBlockId,
     aiExcerptCardId: aiExcerptCard.blockId,
+    bulk68DocsVerified: foundSet.size,
+    nativePdfAnnotationsParsed: nativeAnnos.annotations.length,
+    repairedChaptersCount: repairedN,
   });
 } catch (err) {
   console.error('REAL SIYUAN E2E FAILED:', err);
