@@ -222,6 +222,19 @@ export interface DraftCardRecord {
   approvedBlockId?: string | null;
 }
 
+export interface AiExplanationRecord {
+  id: string;
+  sourceBlockId: string;
+  rootDocId: string;
+  title: string;
+  pdfAsset?: string | null;
+  pdfPage?: number | null;
+  userQuestion?: string;
+  explanationMd: string;
+  siyuanBlockId?: string | null;
+  createdAt: number;
+}
+
 export type ActivityEventType =
   | 'review_item'
   | 'advance_reading'

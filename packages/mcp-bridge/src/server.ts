@@ -7,7 +7,7 @@ export function createMemoFlowSiYuanMcpServer(options: SiYuanBridgeOptions = {})
   const client = new SiYuanMcpBridgeClient(options);
   const server = new McpServer({
     name: 'memoflow-siyuan',
-    version: '0.2.0',
+    version: '0.8.0',
   });
 
   server.tool(
@@ -148,6 +148,44 @@ export function createMemoFlowSiYuanMcpServer(options: SiYuanBridgeOptions = {})
           {
             type: 'text' as const,
             text: JSON.stringify(res, null, 2),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'publish_ai_explanation',
+    'Publish a thorough, structured AI deep explanation (Markdown + LaTeX) for the user\'s current SiYuan page/PDF back into SiYuan Note AND MemoFlow\'s interactive AI Explanation panel, so the user can highlight any confusing part of the explanation and turn it into an FSRS-6 flashcard or excerpt in 1 click.',
+    {
+      title: z.string().min(1).describe('Clear title of this page/concept deep explanation'),
+      explanationMd: z
+        .string()
+        .min(10)
+        .describe('Detailed, structured Markdown + LaTeX explanation (intuition, step-by-step formula breakdown, examples, pitfalls)'),
+      sourceBlockId: z.string().optional().describe('Optional SiYuan block/doc ID (defaults to active reading anchor)'),
+      pdfPage: z.number().int().positive().optional().describe('Optional PDF page number being explained'),
+      userQuestion: z.string().optional().describe('Optional specific user question or follow-up excerpt being answered'),
+      appendToSiYuanDoc: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe('Whether to also append the explanation natively into the SiYuan document (default true)'),
+    },
+    async ({ title, explanationMd, sourceBlockId, pdfPage, userQuestion, appendToSiYuanDoc }) => {
+      const res = await client.publishAiExplanation({
+        title,
+        explanationMd,
+        sourceBlockId,
+        pdfPage,
+        userQuestion,
+        appendToSiYuanDoc,
+      });
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `已将超详细精讲《${title}》写回思源笔记与 MemoFlow「🤖 AI 精讲」面板（explanationId=${res.explanationId}${res.siyuanBlockId ? `, siyuanBlockId=${res.siyuanBlockId}` : ''}）。用户现在可以直接在精讲里划选任何没听懂的部分，一键存为 FSRS-6 闪卡/公式挖空卡，或继续追问！`,
           },
         ],
       };

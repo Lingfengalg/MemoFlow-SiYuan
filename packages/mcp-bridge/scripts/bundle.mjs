@@ -31,11 +31,12 @@ writeFileSync(
       name: 'memoflow-siyuan',
       displayName: 'MemoFlow 思源免截图伴读',
       description: 'Connect Antigravity to SiYuan Note for zero-screenshot PDF/formula AI companion reading, knowledge search, and idempotent FSRS-6 draft flashcards.',
-      version: '0.2.0',
+      version: '0.8.0',
       logo: 'assets/logo.svg',
       repository: 'https://github.com/Lingfengalg/MemoFlow-SiYuan',
       suggestedPrompts: [
-        '读取我思源笔记当前正在看的段落和公式截图，帮我讲透核心直觉',
+        '读取我思源笔记当前正在看的这一页和 PDF 截图，写一份最详细的逐点精讲并直接发回思源',
+        '针对我刚才在 AI 讲解里划选的还是不太懂的那一段，用更通俗的例子拆解并写回思源',
         '结合思源里的笔记，把刚才卡壳的定理提炼成 2 张原子闪卡送到待审草稿',
         '查看我今天在思源里的渐进学习队列进度和洛谷打卡热力图',
       ],
@@ -57,6 +58,7 @@ writeFileSync(
           tools: {
             configure_siyuan_connection: { eager: true },
             get_reading_anchor: { eager: true },
+            publish_ai_explanation: { eager: true },
             propose_draft_cards: { eager: true },
           },
         },

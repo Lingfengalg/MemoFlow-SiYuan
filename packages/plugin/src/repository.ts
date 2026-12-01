@@ -29,6 +29,7 @@ import {
   splitMarkdownIntoSections,
   type ActivityEvent,
   type ActivityEventType,
+  type AiExplanationRecord,
   type AutomationConfig,
   type ClozeKind,
   type ComposedUnifiedQueue,
@@ -79,6 +80,7 @@ export const PETAL_BASE = '/data/storage/petal/memoflow-siyuan';
 export const STATE_FILE = `${PETAL_BASE}/state.json`;
 export const ACTIVE_ANCHOR_FILE = `${PETAL_BASE}/active-anchor.json`;
 export const DRAFTS_FILE = `${PETAL_BASE}/drafts.json`;
+export const EXPLANATIONS_FILE = `${PETAL_BASE}/explanations.json`;
 
 export interface PersistedMemoFlowState {
   version: 1;
@@ -146,6 +148,7 @@ function buildPathIds(notebookId: string, path: string, rootDocId: string, block
 export class MemoFlowRepository {
   public state: PersistedMemoFlowState = createEmptyState();
   public drafts: DraftCardRecord[] = [];
+  public explanations: AiExplanationRecord[] = [];
   public activeAnchor: ReadingAnchorPayload | null = null;
   private loaded = false;
 
@@ -153,10 +156,11 @@ export class MemoFlowRepository {
 
   public async load(force = false): Promise<void> {
     if (this.loaded && !force) return;
-    const [rawState, rawDrafts, rawAnchor] = await Promise.all([
+    const [rawState, rawDrafts, rawAnchor, rawExplanations] = await Promise.all([
       this.api.getFileText(STATE_FILE).catch(() => null),
       this.api.getFileText(DRAFTS_FILE).catch(() => null),
       this.api.getFileText(ACTIVE_ANCHOR_FILE).catch(() => null),
+      this.api.getFileText(EXPLANATIONS_FILE).catch(() => null),
     ]);
 
     if (rawState) {
@@ -207,6 +211,19 @@ export class MemoFlowRepository {
         this.activeAnchor = null;
       }
     }
+
+    if (rawExplanations) {
+      try {
+        const parsed = JSON.parse(rawExplanations) as { explanations?: AiExplanationRecord[] } | AiExplanationRecord[];
+        this.explanations = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.explanations)
+            ? parsed.explanations
+            : [];
+      } catch {
+        this.explanations = [];
+      }
+    }
     this.loaded = true;
   }
 
@@ -216,6 +233,10 @@ export class MemoFlowRepository {
 
   public async saveDrafts(): Promise<void> {
     await this.api.putFileText(DRAFTS_FILE, JSON.stringify({ drafts: this.drafts }, null, 2));
+  }
+
+  public async saveExplanations(): Promise<void> {
+    await this.api.putFileText(EXPLANATIONS_FILE, JSON.stringify({ explanations: this.explanations }, null, 2));
   }
 
   public async saveAnchor(): Promise<void> {
@@ -1621,6 +1642,161 @@ export class MemoFlowRepository {
     this.activeAnchor = anchor;
     await this.saveAnchor();
     return anchor;
+  }
+
+  /**
+   * Captures the ENTIRE current page (full SiYuan doc Markdown + optional rendered PDF page PNG
+   * + embedded images) into active-anchor.json so Antigravity can produce a maximally detailed
+   * structured explanation and publish it back via `publish_ai_explanation`.
+   */
+  public async requestPageDeepExplanation(
+    blockId: string,
+    options: {
+      pageImageAsset?: string | null;
+      pdfAsset?: string | null;
+      pdfPage?: number | null;
+      selectedText?: string;
+      userQuestion?: string;
+      titleOverride?: string;
+    } = {},
+    nowMs = Date.now(),
+  ): Promise<ReadingAnchorPayload> {
+    await this.load();
+    const blk = await this.api.getBlockById(blockId);
+    const node = this.state.nodes[blockId];
+    const live = await this.getLiveBlockContent(blockId);
+
+    const rootDocId = blk?.root_id ?? node?.rootDocId ?? blockId;
+    const notebookId = blk?.box ?? node?.notebookId ?? '';
+    const title =
+      options.titleOverride?.trim() ||
+      node?.title ||
+      blk?.hpath?.split('/').pop() ||
+      live.hpath?.split('/').pop() ||
+      blockId;
+
+    const mergedImages = [
+      ...new Set(
+        [
+          ...(options.pageImageAsset ? [options.pageImageAsset] : []),
+          ...live.images,
+        ].filter(Boolean),
+      ),
+    ].slice(0, 4);
+
+    const fullMd = live.markdown.trim();
+    const selectedText = options.selectedText?.trim() || fullMd.slice(0, 12000);
+    const defaultQuestion = options.pdfPage
+      ? `请对《${title}》第 ${options.pdfPage} 页的全部内容做最详细的逐段/逐公式深度精讲（包含核心直觉、符号与公式逐项拆解、几何/物理意义、推导细节和易错点），并在讲解完成后调用 publish_ai_explanation 写回思源，方便我直接划选其中不懂的部分存成卡片。`
+      : `请对当前页《${title}》的全部内容做最详细的逐段/逐公式深度精讲（包含核心直觉、符号与公式逐项拆解、推导细节、例子与易错点），并在讲解完成后调用 publish_ai_explanation 写回思源，方便我直接划选其中不懂的部分存成卡片。`;
+
+    const anchor: ReadingAnchorPayload = {
+      id: makeId('anc'),
+      blockId,
+      rootDocId,
+      notebookId,
+      title,
+      selectedText,
+      surroundingMarkdown: fullMd.slice(0, 16000),
+      assetImages: mergedImages,
+      pdfAsset: options.pdfAsset ?? live.pdfAsset ?? node?.sourceAnchor?.pdfAsset ?? null,
+      pdfPage: options.pdfPage ?? node?.sourceAnchor?.pdfPage ?? null,
+      userQuestion: options.userQuestion?.trim() || defaultQuestion,
+      capturedAt: nowMs,
+    };
+
+    this.activeAnchor = anchor;
+    await this.saveAnchor();
+    return anchor;
+  }
+
+  public async refreshExplanations(): Promise<AiExplanationRecord[]> {
+    const raw = await this.api.getFileText(EXPLANATIONS_FILE).catch(() => null);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { explanations?: AiExplanationRecord[] } | AiExplanationRecord[];
+        this.explanations = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.explanations)
+            ? parsed.explanations
+            : [];
+      } catch {
+        // keep current
+      }
+    }
+    return this.explanations;
+  }
+
+  public getExplanationsForNode(blockId: string, rootDocId?: string | null): AiExplanationRecord[] {
+    const node = this.state.nodes[blockId];
+    const targetRoot = rootDocId ?? node?.rootDocId ?? blockId;
+    return this.explanations
+      .filter(
+        (e) =>
+          e.sourceBlockId === blockId ||
+          e.rootDocId === targetRoot ||
+          e.sourceBlockId === targetRoot,
+      )
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public async saveManualAiExplanation(input: {
+    sourceBlockId: string;
+    title?: string;
+    explanationMd: string;
+    pdfAsset?: string | null;
+    pdfPage?: number | null;
+    userQuestion?: string;
+    appendToSiYuanDoc?: boolean;
+  }): Promise<AiExplanationRecord> {
+    await this.load();
+    await this.refreshExplanations();
+    const cleanMd = input.explanationMd.trim();
+    if (!cleanMd) throw new Error('讲解内容不能为空');
+
+    const blk = await this.api.getBlockById(input.sourceBlockId).catch(() => null);
+    const node = this.state.nodes[input.sourceBlockId];
+    const rootDocId = blk?.root_id ?? node?.rootDocId ?? input.sourceBlockId;
+    const title = input.title?.trim() || node?.title || blk?.hpath?.split('/').pop() || 'AI 深度精讲';
+
+    let siyuanBlockId: string | null = null;
+    if (input.appendToSiYuanDoc !== false && blk) {
+      const pageHint = input.pdfPage ? `（p.${input.pdfPage}）` : '';
+      const appendMd = [`> **🤖 AI 深度精讲：${title}${pageHint}**`, '', cleanMd].join('\n');
+      try {
+        siyuanBlockId = await this.api.appendChildBlock(rootDocId, appendMd);
+        if (siyuanBlockId) {
+          await this.api.setBlockAttrs(siyuanBlockId, { 'custom-mf-ai-note': '1' }).catch(() => {});
+        }
+      } catch {
+        // Still persist in explanations.json
+      }
+    }
+
+    const record: AiExplanationRecord = {
+      id: makeId('exp'),
+      sourceBlockId: input.sourceBlockId,
+      rootDocId,
+      title,
+      pdfAsset: input.pdfAsset ?? node?.sourceAnchor?.pdfAsset ?? null,
+      pdfPage: input.pdfPage ?? node?.sourceAnchor?.pdfPage ?? null,
+      userQuestion: input.userQuestion?.trim() || undefined,
+      explanationMd: cleanMd,
+      siyuanBlockId,
+      createdAt: Date.now(),
+    };
+
+    this.explanations.unshift(record);
+    if (this.explanations.length > 200) this.explanations = this.explanations.slice(0, 200);
+    await this.saveExplanations();
+    return record;
+  }
+
+  public async deleteAiExplanation(id: string): Promise<void> {
+    await this.load();
+    await this.refreshExplanations();
+    this.explanations = this.explanations.filter((e) => e.id !== id);
+    await this.saveExplanations();
   }
 
   public async refreshDrafts(): Promise<DraftCardRecord[]> {

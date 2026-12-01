@@ -6,6 +6,7 @@ import {
   computeStudyDayKey,
   DEFAULT_UNIFIED_FLOW_RULES,
   normalizePriority,
+  type AiExplanationRecord,
   type ClozeKind,
   type DraftCardRecord,
   type FormulaClozeSpec,
@@ -19,6 +20,7 @@ const PETAL_BASE = '/data/storage/petal/memoflow-siyuan';
 const STATE_FILE = `${PETAL_BASE}/state.json`;
 const ACTIVE_ANCHOR_FILE = `${PETAL_BASE}/active-anchor.json`;
 const DRAFTS_FILE = `${PETAL_BASE}/drafts.json`;
+const EXPLANATIONS_FILE = `${PETAL_BASE}/explanations.json`;
 
 interface PersistedStateShape {
   rules?: Partial<UnifiedFlowRules>;
@@ -297,6 +299,95 @@ export class SiYuanMcpBridgeClient {
 
     await this.putFileText(DRAFTS_FILE, JSON.stringify({ drafts }, null, 2));
     return { createdCount: createdIds.length, replayed: false, draftIds: createdIds };
+  }
+
+  /**
+   * Publishes a detailed AI page/section explanation back to BOTH:
+   * 1) /data/storage/petal/memoflow-siyuan/explanations.json (for interactive highlight-to-card study)
+   * 2) Optionally directly appended as a native SiYuan block inside the user's document so they can
+   *    read and highlight confusing parts directly inside SiYuan's native editor!
+   */
+  public async publishAiExplanation(input: {
+    sourceBlockId?: string;
+    title: string;
+    explanationMd: string;
+    pdfPage?: number | null;
+    userQuestion?: string;
+    appendToSiYuanDoc?: boolean;
+  }): Promise<{ explanationId: string; sourceBlockId: string; siyuanBlockId: string | null }> {
+    const active = await this.getActiveReadingAnchor().catch(() => ({ anchor: null, images: [] }));
+    const sourceBlockId = input.sourceBlockId || active.anchor?.blockId || '';
+    const rootDocId = active.anchor?.rootDocId || sourceBlockId;
+    const pdfAsset = active.anchor?.pdfAsset ?? null;
+    const pdfPage = input.pdfPage ?? active.anchor?.pdfPage ?? null;
+    const cleanTitle = input.title.trim() || `AI 深度精讲：${active.anchor?.title || '当前页'}`;
+    const cleanMd = input.explanationMd.trim();
+    if (!cleanMd) throw new Error('explanationMd 不能为空');
+
+    let siyuanBlockId: string | null = null;
+    if (input.appendToSiYuanDoc !== false && (rootDocId || sourceBlockId)) {
+      const targetParent = rootDocId || sourceBlockId;
+      const pageHint = pdfPage ? `（p.${pdfPage}）` : '';
+      const appendMd = [
+        `> **🤖 AI 深度精讲：${cleanTitle}${pageHint}**`,
+        '',
+        cleanMd,
+      ].join('\n');
+      try {
+        const ops = await this.postJson<Array<{ doOperations?: Array<{ id?: string }> }>>('/api/block/appendBlock', {
+          dataType: 'markdown',
+          data: appendMd,
+          parentID: targetParent,
+        });
+        siyuanBlockId = ops?.[0]?.doOperations?.[0]?.id ?? null;
+        if (siyuanBlockId) {
+          await this.postJson('/api/attr/setBlockAttrs', {
+            id: siyuanBlockId,
+            attrs: { 'custom-mf-ai-note': '1' },
+          }).catch(() => {});
+        }
+      } catch {
+        // Still persist to explanations.json even if doc append wasn't possible
+      }
+    }
+
+    const raw = await this.getFileText(EXPLANATIONS_FILE);
+    let explanations: AiExplanationRecord[] = [];
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { explanations?: AiExplanationRecord[] } | AiExplanationRecord[];
+        explanations = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.explanations)
+            ? parsed.explanations
+            : [];
+      } catch {
+        explanations = [];
+      }
+    }
+
+    const record: AiExplanationRecord = {
+      id: `exp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      sourceBlockId: sourceBlockId || rootDocId,
+      rootDocId,
+      title: cleanTitle,
+      pdfAsset,
+      pdfPage,
+      userQuestion: input.userQuestion?.trim() || active.anchor?.userQuestion || undefined,
+      explanationMd: cleanMd,
+      siyuanBlockId,
+      createdAt: Date.now(),
+    };
+
+    explanations.unshift(record);
+    if (explanations.length > 200) explanations = explanations.slice(0, 200);
+    await this.putFileText(EXPLANATIONS_FILE, JSON.stringify({ explanations }, null, 2));
+
+    return {
+      explanationId: record.id,
+      sourceBlockId: record.sourceBlockId,
+      siyuanBlockId,
+    };
   }
 
   public async getStudyProgress(nowMs = Date.now()) {

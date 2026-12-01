@@ -87,6 +87,24 @@ test('SiYuanMcpBridgeClient reads active anchor with real PNG image, searches SQ
       return;
     }
 
+    if (url === '/api/block/appendBlock') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          code: 0,
+          msg: '',
+          data: [{ doOperations: [{ id: '20261201100000-aiexp01' }] }],
+        }),
+      );
+      return;
+    }
+
+    if (url === '/api/attr/setBlockAttrs') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ code: 0, msg: '', data: null }));
+      return;
+    }
+
     res.statusCode = 404;
     res.end();
   });
@@ -144,6 +162,16 @@ test('SiYuanMcpBridgeClient reads active anchor with real PNG image, searches SQ
 
     const prog = await client.getStudyProgress();
     assert.equal(prog.queueStats.draftsCount, 1);
+
+    const pub = await client.publishAiExplanation({
+      title: 'SVD 深度精讲',
+      explanationMd: '## 直觉\n矩阵 $A = U \\Sigma V^T$ 把空间做旋转-缩放-再旋转。',
+      appendToSiYuanDoc: true,
+    });
+    assert.ok(pub.explanationId);
+    assert.equal(pub.siyuanBlockId, '20261201100000-aiexp01');
+    const rawExp = files.get('/data/storage/petal/memoflow-siyuan/explanations.json')?.toString('utf8');
+    assert.ok(rawExp && rawExp.includes('SVD 深度精讲'));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

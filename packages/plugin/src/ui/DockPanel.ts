@@ -19,6 +19,8 @@ export interface DockPanelCallbacks {
   onEnrollActiveDoc: () => Promise<void>;
   onSplitActiveDoc: () => void;
   onExtractSelection: () => Promise<void>;
+  onSelectionToCard: () => void;
+  onOpenAiExplain: (blockId?: string | null) => void;
   onOpenFlow: (opts?: { diveId?: string | null; view?: 'flow' | 'queue' | 'tree' | 'exams' | 'drafts' | 'dives' | 'automation' }) => void;
   onOpenPdfAutoImport: () => void;
   onOpenExternalImport: () => void;
@@ -72,6 +74,7 @@ export class DockPanelController {
       const isRead = activeNode.kind === 'topic' || activeNode.kind === 'excerpt';
       const nextAdv = isRead ? scheduleReadingAdvance(activeNode, Date.now(), this.repo.state.rules) : null;
       const pdfAsset = activeNode.sourceAnchor?.pdfAsset ?? null;
+      const expCount = this.repo.getExplanationsForNode(activeNode.blockId, activeNode.rootDocId).length;
       activeCardHtml = `
         <div class="mf-dock-section">
           <div class="mf-dock-title">
@@ -90,6 +93,10 @@ export class DockPanelController {
             }
             <button id="mf-dn-skip" class="mf-btn" style="padding:5px 8px;font-size:12px;" title="今天跳过，自动把后续顺延往前补位" type="button">⏭ 跳过</button>
           </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:5px;">
+            <button id="mf-dn-aiexp" class="mf-btn" style="flex:1;justify-content:center;padding:4px 7px;font-size:11px;" title="让 AI 详细精讲本页，划选不懂部分一键制卡" type="button">🤖 AI 精讲${expCount > 0 ? ` (${expCount})` : ''}</button>
+            <button id="mf-dn-selcard" class="mf-btn" style="flex:1;justify-content:center;padding:4px 7px;font-size:11px;" title="把当前在思源里划选的不懂部分直接存为闪卡" type="button">⚡ 选区转卡</button>
+          </div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;">
             ${pdfAsset ? `<button id="mf-dn-pdf" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">📄 原生PDF</button>` : ''}
             <button id="mf-dn-extract" class="mf-btn" style="padding:3px 7px;font-size:11px;" type="button">✂ 摘录选区</button>
@@ -102,9 +109,13 @@ export class DockPanelController {
       activeCardHtml = `
         <div class="mf-dock-section">
           <div class="mf-dock-title"><span>📖 原生思源文档</span></div>
-          <div style="display:flex;gap:6px;">
+          <div style="display:flex;gap:6px;margin-bottom:5px;">
             <button id="mf-dn-enroll" class="mf-btn mf-btn--primary" style="flex:1;justify-content:center;font-size:12px;" type="button">➕ 加入渐进队列</button>
             <button id="mf-dn-split" class="mf-btn" style="font-size:12px;" type="button">✂ 拆节</button>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button id="mf-dn-aiexp" class="mf-btn" style="flex:1;justify-content:center;font-size:11px;padding:4px 6px;" type="button">🤖 AI 深度精讲</button>
+            <button id="mf-dn-selcard" class="mf-btn" style="flex:1;justify-content:center;font-size:11px;padding:4px 6px;" type="button">⚡ 选区转卡</button>
           </div>
         </div>
       `;
@@ -284,6 +295,8 @@ export class DockPanelController {
           this.callbacks.onOpenPdfInSiYuan(activeNode.sourceAnchor.pdfAsset, activeNode.sourceAnchor.pdfPage ?? 1);
         }
       });
+      this.container.querySelector('#mf-dn-aiexp')?.addEventListener('click', () => this.callbacks.onOpenAiExplain(activeNode.blockId));
+      this.container.querySelector('#mf-dn-selcard')?.addEventListener('click', () => this.callbacks.onSelectionToCard());
       this.container.querySelector('#mf-dn-extract')?.addEventListener('click', () => void this.callbacks.onExtractSelection());
       this.container.querySelector('#mf-dn-dismiss')?.addEventListener('click', async () => {
         await this.repo.dismissNode(activeNode.blockId);
@@ -302,6 +315,8 @@ export class DockPanelController {
     } else if (activeDocId) {
       this.container.querySelector('#mf-dn-enroll')?.addEventListener('click', () => void this.callbacks.onEnrollActiveDoc());
       this.container.querySelector('#mf-dn-split')?.addEventListener('click', () => this.callbacks.onSplitActiveDoc());
+      this.container.querySelector('#mf-dn-aiexp')?.addEventListener('click', () => this.callbacks.onOpenAiExplain(activeDocId));
+      this.container.querySelector('#mf-dn-selcard')?.addEventListener('click', () => this.callbacks.onSelectionToCard());
     }
 
     // Bind clickable queue items -> DIRECT native SiYuan reading (or quick card popup!)

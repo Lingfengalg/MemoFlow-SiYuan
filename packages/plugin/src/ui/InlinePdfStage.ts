@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { showMessage } from 'siyuan';
 import { cleanExtractedPdfText, type IrNodeRecord } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
+import { openAiExplanationModal } from './AiExplanationModal.js';
 import { openImageClozeModal } from './ClozeModal.js';
 
 let inlinePdfWorkerReady = false;
@@ -61,14 +62,15 @@ export function mountInlinePdfStage(options: {
         <button id="mf-pdf-zin" class="mf-btn" style="padding:3px 8px;font-size:12px;" type="button">+</button>
       </div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <button id="mf-pdf-extract-pg" class="mf-btn" style="padding:3px 9px;font-size:12px;" type="button">📝 提取此页文字入摘录</button>
+        <button id="mf-pdf-ai-page" class="mf-btn mf-btn--primary" style="padding:3px 9px;font-size:12px;" title="把当前完整 PDF 页面高清截图直传 Antigravity 做最详细讲解，并支持划选不懂部分秒存卡片" type="button">🤖 整页 AI 精讲</button>
+        <button id="mf-pdf-extract-pg" class="mf-btn" style="padding:3px 9px;font-size:12px;" type="button">📝 提取文字</button>
         <button id="mf-pdf-crop-cloze" class="mf-btn mf-btn--primary" style="padding:3px 9px;font-size:12px;display:none;" type="button">⚡ 裁图制遮挡卡</button>
-        <button id="mf-pdf-crop-ai" class="mf-btn" style="padding:3px 9px;font-size:12px;display:none;" type="button">🤖 裁图发 AI 伴读</button>
+        <button id="mf-pdf-crop-ai" class="mf-btn" style="padding:3px 9px;font-size:12px;display:none;" type="button">🤖 裁图发 AI 精讲</button>
         <button id="mf-pdf-crop-clear" class="mf-btn" style="padding:3px 7px;font-size:12px;display:none;" type="button">清框</button>
       </div>
     </div>
     <div style="font-size:11px;color:var(--b3-theme-on-surface);padding:4px 12px;border-bottom:1px solid var(--b3-border-color);background:var(--b3-theme-surface);">
-      提示：直接在下方 PDF 页面上<strong>按住左键拖框</strong>，松手即可将框内公式/插图一键裁成图片遮挡卡或发送给 Antigravity 伴读；翻页会自动记忆页码进度。
+      提示：点右上角<strong>「🤖 整页 AI 精讲」</strong>把整页发给 AI 做最详细讲解并划选不懂处制卡；也可直接在页面上<strong>按住左键拖框</strong>局部裁图制卡。
     </div>
     <div class="mf-pdf-canvas-viewport" id="mf-pdf-vp">
       <div id="mf-pdf-status" style="padding:28px;font-size:13px;color:var(--b3-theme-on-surface);">正在加载 PDF 页面 (${pdfAssetPath})…</div>
@@ -187,6 +189,13 @@ export function mountInlinePdfStage(options: {
     return new Uint8Array(await blob.arrayBuffer());
   };
 
+  const captureFullPagePngBytes = async (): Promise<Uint8Array> => {
+    if (!canvas.width || !canvas.height) throw new Error('PDF 页面尚未渲染完成，请稍候片刻');
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('整页导出 PNG 失败');
+    return new Uint8Array(await blob.arrayBuffer());
+  };
+
   // Pointer drag selection on PDF canvas
   let dragStart: { x: number; y: number } | null = null;
   cwrap.addEventListener('pointerdown', (e) => {
@@ -257,23 +266,47 @@ export function mountInlinePdfStage(options: {
     }
   });
 
+  wrap.querySelector('#mf-pdf-ai-page')!.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    btn.disabled = true;
+    btn.textContent = '上传整页中...';
+    try {
+      const bytes = await captureFullPagePngBytes();
+      const fileName = `mf-pdf-fullpage-p${currentPage}-${Date.now()}.png`;
+      const assetPath = await repo.api.uploadImageAsset(fileName, bytes, 'image/png');
+      openAiExplanationModal({
+        repo,
+        sourceBlockId: node.blockId,
+        pdfAsset: pdfAssetPath,
+        pdfPage: currentPage,
+        initialPageImageAsset: assetPath,
+        autoRequestOnOpen: true,
+        onMutated: () => options.onMutated(),
+      });
+    } catch (err) {
+      showMessage(err instanceof Error ? err.message : String(err), 4000, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🤖 整页 AI 精讲';
+    }
+  });
+
   btnCropAi.addEventListener('click', async () => {
     try {
       const bytes = await captureCroppedPngBytes();
       const fileName = `mf-pdf-ai-p${currentPage}-${Date.now()}.png`;
       const assetPath = await repo.api.uploadImageAsset(fileName, bytes, 'image/png');
-      // Capture anchor & attach our freshly cropped PNG directly so Antigravity sees the exact diagram/formula
-      const anchor = await repo.captureReadingAnchor(node.blockId, {
-        selectedText: `[PDF ${pdfAssetPath} 第 ${currentPage}/${totalPages} 页框选区域]`,
-      });
-      anchor.assetImages = [assetPath, ...anchor.assetImages.filter((a) => a !== assetPath)];
-      anchor.pdfAsset = pdfAssetPath;
-      anchor.pdfPage = currentPage;
-      await repo.saveAnchor();
-      showMessage(`已将 PDF 第 ${currentPage} 页高清裁图直传 Antigravity 伴读！`);
       cropRect = null;
       updateCropUi();
-      options.onMutated();
+      openAiExplanationModal({
+        repo,
+        sourceBlockId: node.blockId,
+        pdfAsset: pdfAssetPath,
+        pdfPage: currentPage,
+        initialPageImageAsset: assetPath,
+        autoRequestOnOpen: true,
+        onMutated: () => options.onMutated(),
+      });
     } catch (err) {
       showMessage(err instanceof Error ? err.message : String(err), 4000, 'error');
     }

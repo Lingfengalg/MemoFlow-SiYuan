@@ -15,6 +15,7 @@ import {
   type UnifiedQueueEntry,
 } from '@memoflow-siyuan/core';
 import type { MemoFlowRepository } from '../repository.js';
+import { openAiExplanationModal } from './AiExplanationModal.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ClozeModal.js';
 import { openDeleteDiveDialog, openDeleteNodesDialog } from './DeleteConfirmModal.js';
 import { openElementInspectorModal } from './ElementInspectorModal.js';
@@ -1086,7 +1087,11 @@ export class FlowWorkspaceController {
         <button class="mf-btn" id="mf-act-text-cloze" type="button">文本挖空 (Alt+Z)</button>
         <button class="mf-btn" id="mf-act-formula-cloze" type="button">公式挖空 (Alt+Q)</button>
         <button class="mf-btn" id="mf-act-image-cloze" type="button">图片遮挡</button>
-        <button class="mf-btn" id="mf-act-ai" type="button">发给 AI 伴读</button>
+        <button class="mf-btn mf-btn--primary" id="mf-act-ai-explain" title="发送整页给 AI 做最详细的讲解，并支持划选不懂部分秒制闪卡" type="button">🤖 AI 深度精讲${(() => {
+          const c = this.repo.getExplanationsForNode(node.blockId, node.rootDocId).length;
+          return c > 0 ? ` (${c})` : '';
+        })()}</button>
+        <button class="mf-btn" id="mf-act-ai" type="button">同步伴读锚点</button>
         <button class="mf-btn" id="mf-act-jump" type="button">在思源原生阅读</button>
         ${live.pdfAsset && this.callbacks.onOpenPdf ? `<button class="mf-btn" id="mf-act-native-pdf" type="button">📄 思源原生开 PDF</button>` : ''}
         <button class="mf-btn" id="mf-act-dismiss" type="button">标记已消化 (Dismiss)</button>
@@ -1159,6 +1164,20 @@ export class FlowWorkspaceController {
           assetPaths: live.images,
           defaultPriority: node.effectivePriority,
           onCreated: () => {
+            this.callbacks.onStateChanged();
+            void this.render();
+          },
+        });
+      });
+
+      bar.querySelector('#mf-act-ai-explain')!.addEventListener('click', () => {
+        openAiExplanationModal({
+          repo: this.repo,
+          sourceBlockId: node.blockId,
+          pdfAsset: live.pdfAsset ?? node.sourceAnchor?.pdfAsset ?? null,
+          pdfPage: node.sourceAnchor?.pdfPage ?? null,
+          autoRequestOnOpen: false,
+          onMutated: () => {
             this.callbacks.onStateChanged();
             void this.render();
           },
@@ -1262,11 +1281,18 @@ export class FlowWorkspaceController {
           this.callbacks.onStateChanged();
           await this.render();
         });
-        revealBar.querySelector('#mf-card-ai')!.addEventListener('click', async () => {
-          await this.repo.captureReadingAnchor(node.sourceAnchor?.blockId || node.blockId, {
-            selectedText: node.frontMd || node.title,
+        revealBar.querySelector('#mf-card-ai')!.addEventListener('click', () => {
+          openAiExplanationModal({
+            repo: this.repo,
+            sourceBlockId: node.sourceAnchor?.blockId || node.blockId,
+            pdfAsset: node.sourceAnchor?.pdfAsset ?? null,
+            pdfPage: node.sourceAnchor?.pdfPage ?? null,
+            autoRequestOnOpen: true,
+            onMutated: () => {
+              this.callbacks.onStateChanged();
+              void this.render();
+            },
           });
-          showMessage('已将此卡片上下文发送给 Antigravity 伴读');
         });
         revealBar.querySelector('#mf-card-jump')!.addEventListener('click', () =>
           this.callbacks.onOpenBlock(node.sourceAnchor?.blockId || node.blockId),

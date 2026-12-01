@@ -21,6 +21,11 @@ import { MemoFlowRepository } from './repository.js';
 import { FlowWorkspaceController } from './ui/FlowWorkspace.js';
 import { DockPanelController } from './ui/DockPanel.js';
 import { openFormulaClozeModal, openImageClozeModal } from './ui/ClozeModal.js';
+import {
+  extractCleanSelectionText,
+  openAiExplanationModal,
+  openQuickSelectionToCardDialog,
+} from './ui/AiExplanationModal.js';
 import { openDeleteNodesDialog } from './ui/DeleteConfirmModal.js';
 import { openExternalImportModal } from './ui/ExternalImportModal.js';
 import { openPdfAutoImportModal } from './ui/PdfAutoImportModal.js';
@@ -100,6 +105,16 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       icon: 'iconMemoFlow',
       label: 'MemoFlow：加入渐进阅读队列',
       click: () => void this.handleEnrollBlock(blockId),
+    });
+    detail.menu.addItem({
+      icon: 'iconMemoFlow',
+      label: 'MemoFlow：🤖 AI 深度精讲本页（支持划选制卡）',
+      click: () => this.openAiExplainForBlock(blockId, false),
+    });
+    detail.menu.addItem({
+      icon: 'iconMemoFlow',
+      label: 'MemoFlow：⚡ 划选不懂部分秒存闪卡',
+      click: () => this.handleSelectionToCard(blockId),
     });
     detail.menu.addItem({
       icon: 'iconMemoFlow',
@@ -230,6 +245,8 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
             });
           },
           onExtractSelection: () => this.handleExtractActiveSelection(),
+          onSelectionToCard: () => this.handleSelectionToCard(),
+          onOpenAiExplain: (blockId) => this.openAiExplainForBlock(blockId ?? undefined, false),
           onOpenFlow: (opts) => this.openFlowWorkspace(opts),
           onOpenPdfAutoImport: () => this.openPdfAutoImport(),
           onOpenExternalImport: () =>
@@ -307,6 +324,16 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       langKey: 'nativeSkipNext',
       hotkey: '⌥⇧K',
       callback: () => void this.handleNativeSkipActiveDoc(),
+    });
+    this.addCommand({
+      langKey: 'openAiExplain',
+      hotkey: '⌥⇧G',
+      callback: () => this.openAiExplainForBlock(undefined, false),
+    });
+    this.addCommand({
+      langKey: 'selectionToCard',
+      hotkey: '⌥⇧C',
+      callback: () => this.handleSelectionToCard(),
     });
 
     // 6. Native SiYuan block menu, document title menu & zero-click Auto-Track listeners
@@ -451,6 +478,7 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     const nextAdv = isRead ? scheduleReadingAdvance(node, Date.now(), this.repo.state.rules) : null;
     const pdfAsset = node.sourceAnchor?.pdfAsset ?? null;
 
+    const expCount = this.repo.getExplanationsForNode(node.blockId, node.rootDocId).length;
     bar.innerHTML = `
       <span class="mf-badge" style="font-size:11px;">MemoFlow 渐进阅读</span>
       <select class="mf-select mf-nb-prio" style="padding:1px 5px;font-size:11px;" title="修改优先级">
@@ -463,6 +491,8 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
       }
       <button class="mf-btn mf-nb-skip" style="padding:2px 8px;font-size:11px;" title="跳过今天，把后续顺延往前补位" type="button">⏭ 跳过补位</button>
       ${pdfAsset ? `<button class="mf-btn mf-nb-pdf" style="padding:2px 8px;font-size:11px;" type="button">📄 思源原生开 PDF</button>` : ''}
+      <button class="mf-btn mf-nb-aiexp" style="padding:2px 8px;font-size:11px;" title="让 AI 对本页做最详细的讲解，并可划选不懂部分一键制卡 (Alt+Shift+G)" type="button">🤖 AI 精讲${expCount > 0 ? ` (${expCount})` : ''}</button>
+      <button class="mf-btn mf-nb-selcard" style="padding:2px 8px;font-size:11px;" title="把当前思源文档或 AI 精讲中划选的不懂部分直接存成闪卡 (Alt+Shift+C)" type="button">⚡ 选区转卡</button>
       <button class="mf-btn mf-nb-extract" style="padding:2px 8px;font-size:11px;" type="button">✂ 摘录选区</button>
       <button class="mf-btn mf-nb-dismiss" style="padding:2px 8px;font-size:11px;" type="button">✔ 消化</button>
       <button class="mf-btn mf-btn--danger mf-nb-del" style="padding:2px 8px;font-size:11px;" type="button">🗑 删除</button>
@@ -506,6 +536,8 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     bar.querySelector('.mf-nb-pdf')?.addEventListener('click', () => {
       if (pdfAsset) this.openPdfInSiYuan(pdfAsset, node.sourceAnchor?.pdfPage ?? 1);
     });
+    bar.querySelector('.mf-nb-aiexp')!.addEventListener('click', () => this.openAiExplainForBlock(node.blockId, false));
+    bar.querySelector('.mf-nb-selcard')!.addEventListener('click', () => this.handleSelectionToCard(node.blockId));
     bar.querySelector('.mf-nb-extract')!.addEventListener('click', () => void this.handleExtractActiveSelection());
     bar.querySelector('.mf-nb-dismiss')!.addEventListener('click', async () => {
       await this.repo.dismissNode(node.blockId);
@@ -666,6 +698,41 @@ export default class MemoFlowSiYuanPlugin extends Plugin {
     } catch (err) {
       showMessage(err instanceof Error ? err.message : String(err), 4000, 'error');
     }
+  }
+
+  private openAiExplainForBlock(blockId?: string, autoRequestOnOpen = false): void {
+    const targetId = blockId || this.getActiveRootDocId() || this.getCurrentCursorBlockId();
+    if (!targetId) {
+      showMessage('请先在思源打开一篇文档或将光标放到目标段落上', 3000, 'error');
+      return;
+    }
+    const node = this.repo.state.nodes[targetId];
+    openAiExplanationModal({
+      repo: this.repo,
+      sourceBlockId: targetId,
+      pdfAsset: node?.sourceAnchor?.pdfAsset ?? null,
+      pdfPage: node?.sourceAnchor?.pdfPage ?? null,
+      autoRequestOnOpen,
+      onMutated: () => void this.refreshAllViews(),
+    });
+  }
+
+  private handleSelectionToCard(blockIdOverride?: string): void {
+    const targetId = blockIdOverride || this.getCurrentCursorBlockId() || this.getActiveRootDocId();
+    if (!targetId) {
+      showMessage('请先在思源文档中打开页面或选中不懂的文本', 3000, 'error');
+      return;
+    }
+    const sel = extractCleanSelectionText(null) || window.getSelection()?.toString().trim() || '';
+    const node = this.repo.state.nodes[targetId];
+    openQuickSelectionToCardDialog({
+      repo: this.repo,
+      sourceBlockId: targetId,
+      initialSelection: sel,
+      defaultPriority: node?.effectivePriority ?? 2,
+      sourceLabel: '来自思源原生阅读',
+      onCreated: () => void this.refreshAllViews(),
+    });
   }
 
   private async handleCaptureActiveBlock(): Promise<void> {

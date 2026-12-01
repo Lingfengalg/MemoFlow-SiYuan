@@ -622,7 +622,46 @@ try {
   assert.equal(unlim.unlimited, true);
   assert.equal(repo.getEffectiveRulesForToday().dailyReadingBudget, 9999);
 
-  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.7.0 NATIVE-READ/SKIP/PULL-MORE/UNLIMITED) PASSED!', {
+  // 13. v0.8.0 AI Deep Page Explanation -> MCP publish_ai_explanation -> Highlight-to-Card loop:
+  const deepAnchor = await repo.requestPageDeepExplanation(docId, {
+    pageImageAsset: 'assets/svd-diagram.png',
+    pdfPage: 7,
+  });
+  assert.equal(deepAnchor.pdfPage, 7);
+  assert.ok(deepAnchor.assetImages.includes('assets/svd-diagram.png'));
+
+  const publishedExp = await mcpClient.publishAiExplanation({
+    sourceBlockId: docId,
+    title: '奇异值分解 SVD 第 7 页精讲',
+    pdfPage: 7,
+    appendToSiYuanDoc: true,
+    explanationMd: [
+      '## 1. 核心直觉',
+      '矩阵 $A$ 作用于单位球面，先经 $V^T$ 正交旋转，再沿主轴拉伸 $\\sigma_i$ 倍，最后经 $U$ 旋转。',
+      '',
+      '## 2. 易错点',
+      '非方阵没有特征分解，但一定存在奇异值分解 $A = U \\Sigma V^T$。',
+    ].join('\n'),
+  });
+  assert.ok(publishedExp.explanationId, 'MCP publishAiExplanation must return explanationId');
+  assert.ok(publishedExp.siyuanBlockId, 'MCP publishAiExplanation must append a real native SiYuan block');
+
+  const refreshedExps = await repo.refreshExplanations();
+  const nodeExps = repo.getExplanationsForNode(docId);
+  assert.ok(refreshedExps.length >= 1 && nodeExps.length >= 1, 'Repository must receive published AI explanation');
+  assert.ok(nodeExps[0].explanationMd.includes('非方阵没有特征分解'));
+
+  // Simulate user highlighting a confusing excerpt from the AI explanation & saving as FSRS-6 card
+  const aiExcerptCard = await repo.createClozeCard(docId, {
+    title: '非方阵为什么总能做 SVD',
+    clozeKind: 'qa',
+    frontMd: '请解释：非方阵没有特征分解，为什么一定存在 SVD？',
+    backMd: '非方阵没有特征分解，但一定存在奇异值分解 $A = U \\Sigma V^T$。',
+    priority: 1,
+  });
+  assert.equal(aiExcerptCard.effectivePriority, 1);
+
+  console.log('\nALL REAL SIYUAN KERNEL v' + version + ' E2E TESTS (INCLUDING v0.8.0 AI DEEP EXPLANATION & HIGHLIGHT-TO-CARD) PASSED!', {
     notebookId,
     docId,
     pdfSectionsCreated: imported.createdSectionDocIds.length,
@@ -641,6 +680,8 @@ try {
     trueRetentionReviews: retentionReport.totalReviews,
     todayScore: progress.todayScore,
     pngBytesVerified: mcpAnchor.images[0].bytes,
+    aiExplanationBlockId: publishedExp.siyuanBlockId,
+    aiExcerptCardId: aiExcerptCard.blockId,
   });
 } catch (err) {
   console.error('REAL SIYUAN E2E FAILED:', err);

@@ -14,6 +14,8 @@ export function openKeyboardHelpModal(): void {
           <div class="mf-kb-row"><kbd>Ctrl+Enter</kbd><span>推进当前渐进阅读并排程下次</span></div>
           <div class="mf-kb-row"><kbd>Alt+K</kbd><span>跳过今天，自动把后续顺延项往前补位 (Skip)</span></div>
           <div class="mf-kb-row"><kbd>Alt+Shift+N / K</kbd><span>在思源原生编辑器中直接推进 / 跳过并跳下一篇</span></div>
+          <div class="mf-kb-row"><kbd>Alt+Shift+G</kbd><span>打开 AI 逐页深度精讲面板（支持划选制卡）</span></div>
+          <div class="mf-kb-row"><kbd>Alt+Shift+C</kbd><span>把思源正文或 AI 精讲中划选的不懂部分秒存闪卡</span></div>
           <div class="mf-kb-row"><kbd>Alt+X</kbd><span>原地摘录当前选中文本 (Extract)</span></div>
           <div class="mf-kb-row"><kbd>Alt+Z</kbd><span>原地生成文本挖空卡 (Cloze)</span></div>
           <div class="mf-kb-row"><kbd>Alt+Q</kbd><span>打开公式局部挖空编辑器</span></div>
